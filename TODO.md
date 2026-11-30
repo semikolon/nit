@@ -30,9 +30,12 @@ by one: each session stages into its own index. `docs/session_private_index_desi
   was staged, is handled since `e05da1cc`. Since 2026-11-30 staging a path again moves its
   base, and a staged version equal to the file on disk commits without a re-add
   (`docs/session_private_index_design_2026-10-18.md` § Staging again).
-- [ ] **Roll the 2026-11-30 fix out** (needs Fredrik's OK): move `~/dotfiles/.nit-version` to the
-  new commit, run `scripts/stage-nit-prebuilt.sh` for Shannon first, then `nit update` per machine.
-  Until then every machine runs `f183b6b`, which still has the refusal.
+- [ ] **Shannon takes the 2026-11-30 fix at its first sync.** The Mac and Darwin run `993659d`
+  since 2026-11-30 (pin moved in dotfiles `b152cc5b`). Shannon was not on the network that day;
+  its copy is staged on Darwin (`~/.local/share/nit/prebuilt/nit-993659d…-aarch64-unknown-linux-gnu`),
+  so its `rebuild-nit` trigger fetches it once Shannon reaches Darwin. Check with
+  `ssh shannon nit --version`. On the Mac the pin commit alone did not rebuild nit (a commit of
+  plain files runs no triggers); `nit run rebuild-nit` did.
 
 ## A session's template review outlives the commit that deployed it (found 2026-10-18)
 
