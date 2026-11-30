@@ -16,15 +16,6 @@
 are not staged by this session"*), so every file had to be named. Wanted: `nit commit -- <dir>` takes the session's
 staged entries under that directory, deletions included.
 
-## `nit add` again does not clear "committed by someone else" (open; seen 5, 12, 15, 25 and 30 November 2026)
-
-- [ ] **The refusal tells the session to `nit add` the path again, and that cannot work.** `note_changes` (`src/session.rs`) records the base a path was staged on once (`meta.staged.entry(p).or_insert_with(...)`, also the `extra` insert in `rebuild`), and the test `restaging_keeps_the_first_base` holds it there. So re-adding, `nit reset`, `git restore --staged` or `nit commit -- <path>` leaves the old base, and the commit is refused for as long as the session's record keeps the path. Fix: when `nit add` stages a path whose recorded base differs from HEAD's blob, move the base to HEAD's blob (the session has just staged on top of the new version); test that a re-add after another session's commit goes through, and that a commit without the re-add is still refused.
-  - **Until fixed, the way through:** one `nit add` and `nit commit` under a fresh session identity (`NIT_SESSION_ANCHOR=<any new name> NIT_SESSION_STARTED=<now>`), whose record starts from the present HEAD. The stale entry stays in the first session's record until that session next commits the path.
-  - **Not by raw `git commit`** with `GIT_INDEX_FILE=$(nit session-index)`: it leaves the **shared** index holding the pre-commit version, a staged revert of the commit just made (cleared with `git reset -q HEAD -- <path>` on the shared index), and the session's next commit of the path is refused again, naming that raw commit as someone else's.
-  - **Reproduced 2026-11-30, five failing tests in `tests/commit_flow.rs` (uncommitted), design put to Fredrik, not ruled.** Read against the founding spec (`~/dotfiles/.claude/specs/nit/requirements.md` AC-1.4: two agents on one plain file get git's standard merge handling, *no novel tooling*; `design.md`: *"Gates that block and instruct get bypassed"*), the refusal is itself the departure: it blocks and instructs a step nit can check is empty, and it was bypassed three ways in November (the record edited by hand, a fresh session identity, a raw commit). Proposed: (1) a commit goes through without a re-add when the staged version has the same bytes as the file on disk now (a re-add would stage the same bytes; one shared work tree means the disk file already holds the other session's edit); (2) otherwise it is refused as today, and `nit add`, `nit reset` or `nit restore` on the path then puts it on top of HEAD as it is now; (3) in both cases nit prints the path and the commit when a three-way comparison shows the staged version lacks lines the other commit added (his pick 2026-11-30: *"With the notice"*). Rejected: committing git's three-way merge of the staged version and HEAD. It collides with README's *No auto-merge, ever*, and measured with `git merge-file` it reports a conflict on the commonest case (two sessions appending at the same place, also when one version contains the other). Rejected too: judging by a two-way diff (*HEAD only adds to what is staged*), which restores a line the other commit deleted.
-  - **The related half's cause, reproduced 2026-11-30:** `session-index` already re-seeds from HEAD. A `nit commit` that waits for the commit lock while HEAD moves and is then refused has rebuilt the session's index on the new HEAD without saving the record, which still names the old one; the next command reads every path committed in between as staged by this session. Fix: the record is written together with the index, and an index entry equal to HEAD is never taken up as staging.
-  - **A related half, as first described:** `GIT_INDEX_FILE=$(nit session-index) git apply --cached` onto a session index seeded from an older HEAD makes the next nit command record every path whose entry differs from HEAD as this session's, paths other sessions committed since included (a commit would revert them; the refusal above stops it). Fix: re-seed the session index from HEAD, keeping only the session's own staged paths, before `session-index` hands it out. Without the fix the way out is emptying `staged` in the session's json, which Claude Code's auto mode (its permission classifier) rightly refuses.
-
 ## Commit gaps: closed by a private staging area per session (2026-10-18)
 
 The three gaps met while templating spela's config (a template target's removal recorded as its
@@ -36,7 +27,12 @@ by one: each session stages into its own index. `docs/session_private_index_desi
   since this session staged them" should be rare and always real (another commit put different
   content in that path). A refusal on a path nobody else touched would mean the compare-and-swap
   base is recorded wrong. The one known false-refusal case, HEAD already holding exactly what
-  was staged, is handled since `e05da1cc`.
+  was staged, is handled since `e05da1cc`. Since 2026-11-30 staging a path again moves its
+  base, and a staged version equal to the file on disk commits without a re-add
+  (`docs/session_private_index_design_2026-10-18.md` § Staging again).
+- [ ] **Roll the 2026-11-30 fix out** (needs Fredrik's OK): move `~/dotfiles/.nit-version` to the
+  new commit, run `scripts/stage-nit-prebuilt.sh` for Shannon first, then `nit update` per machine.
+  Until then every machine runs `f183b6b`, which still has the refusal.
 
 ## A session's template review outlives the commit that deployed it (found 2026-10-18)
 

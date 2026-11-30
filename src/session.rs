@@ -12,8 +12,9 @@
 //! Files, in `~/.local/share/nit/sessions/`:
 //! - `<id>.index`: the session's index, kept equal to HEAD plus its staging;
 //! - `<id>.json`: when the session started, and for each staged path the blob
-//!   HEAD had there when the session first staged it (the compare-and-swap
+//!   HEAD had there when the session last staged it (the compare-and-swap
 //!   base), plus the newest commit the session made (what `--amend` may touch).
+//!   It is written in the same step as the index, so the two never disagree.
 //!
 //! Lifetime: created by the first staging command, the index removed once a
 //! commit leaves nothing staged. A file whose start time is not the live
@@ -36,7 +37,7 @@ type Res<T> = Result<T, Box<dyn std::error::Error>>;
 pub struct Meta {
     #[serde(default)]
     pub started: String,
-    /// Staged path → the blob HEAD had at that path when this session first
+    /// Staged path → the blob HEAD had at that path when this session last
     /// staged it (`None`: the path did not exist in HEAD).
     #[serde(default)]
     pub staged: BTreeMap<String, Option<String>>,
@@ -129,6 +130,12 @@ impl Session {
             let _ = std::fs::remove_file(self.meta_path());
             return;
         }
+        self.write_record(meta);
+    }
+
+    /// Write the record as it is, whatever it holds (atomic: temp file, rename).
+    fn write_record(&self, meta: &Meta) {
+        let _ = std::fs::create_dir_all(Self::dir());
         if let Ok(json) = serde_json::to_string_pretty(meta) {
             let tmp = self.meta_path().with_extension("json.tmp");
             if std::fs::write(&tmp, json).is_ok() {
@@ -180,6 +187,19 @@ impl Session {
                 .filter(|p| !p.is_empty() && !meta.staged.contains_key(*p))
                 .map(String::from)
                 .collect();
+            // An entry equal to HEAD as it is now is not staging, whatever it
+            // was built on: there is nothing in it to commit.
+            let extra = match head(strategy) {
+                Some(h) if !extra.is_empty() => {
+                    let now = entries_at(strategy, &h, &extra)?;
+                    let held = index_entries(strategy, &index, Some(&extra))?;
+                    extra
+                        .into_iter()
+                        .filter(|p| held.get(p) != now.get(p))
+                        .collect()
+                }
+                _ => extra,
+            };
             if !extra.is_empty() {
                 let base = blobs_at(strategy, &built, &extra)?;
                 for p in extra {
@@ -197,6 +217,11 @@ impl Session {
         }
         std::fs::rename(&next, &index)?;
         meta.built_from = head(strategy);
+        // The record goes to disk in the same step as the index it describes.
+        // A commit that was refused after this rebuild used to leave the record
+        // naming the HEAD before, and the next command then read every path
+        // committed in between as staged by this session (2026-11-30).
+        self.write_record(meta);
         Ok(())
     }
 
@@ -212,7 +237,45 @@ impl Session {
             .args(args)
             .status()?;
         let after = index_entries(strategy, &index, None).unwrap_or_else(|_| before.clone());
-        note_changes(&mut meta, &before, &after);
+        let mut touched: Vec<String> = before
+            .keys()
+            .chain(after.keys())
+            .filter(|p| before.get(*p) != after.get(*p))
+            .cloned()
+            .collect();
+        // `nit add` of a path already staged counts even when it changes nothing
+        // in the index: the session has just said "this file, as it is now".
+        if !meta.staged.is_empty() {
+            for p in named_by_add(strategy, &index, args) {
+                if meta.staged.contains_key(&p) {
+                    touched.push(p);
+                }
+            }
+        }
+        touched.sort();
+        touched.dedup();
+        let at_head = match head(strategy) {
+            Some(h) => entries_at(strategy, &h, &touched).unwrap_or_default(),
+            None => BTreeMap::new(),
+        };
+        let moved_base: Vec<(String, Option<String>)> = touched
+            .iter()
+            .filter_map(|p| {
+                let old = meta.staged.get(p)?;
+                let now = at_head.get(p).map(|(_, sha)| sha.clone());
+                (*old != now).then(|| (p.clone(), old.clone()))
+            })
+            .collect();
+        note_staging(&mut meta, &touched, &at_head, &after);
+        for (p, old_base) in &moved_base {
+            if meta.staged.contains_key(p) {
+                let mine = after.get(p).map(|(_, sha)| sha.as_str());
+                let theirs = at_head.get(p).map(|(_, sha)| sha.as_str());
+                if lacks_their_lines(strategy, old_base.as_deref(), mine, theirs) {
+                    eprintln!("{}", lacks_notice(strategy, p));
+                }
+            }
+        }
         self.save(&meta);
         if status.success() {
             Ok(())
@@ -315,33 +378,59 @@ impl Session {
         // session may have staged identically).
         let mut scope: Vec<String> = scope.to_vec();
         if let Some(h) = before.as_deref() {
-            let now = blobs_at(strategy, h, &scope)?;
+            let now = entries_at(strategy, h, &scope)?;
             let mut already = Vec::new();
             let mut moved = Vec::new();
+            let mut lacking = Vec::new();
             for p in &scope {
-                let at_head = now.get(p).cloned();
-                if meta.staged.get(p).cloned().flatten() == at_head {
+                let at_head = now.get(p).map(|(_, sha)| sha.clone());
+                let base = meta.staged.get(p).cloned().flatten();
+                if base == at_head {
                     continue;
                 }
-                if mine.get(p).map(|(_, sha)| sha.clone()) == at_head {
+                if mine.get(p) == now.get(p) {
                     already.push(p.clone());
+                    continue;
+                }
+                // HEAD's version changed since this session staged the path.
+                // When what is staged is the file as it is on disk now, adding
+                // it again would stage the same bytes, so the commit does not
+                // ask for that: every session edits the one work tree, and the
+                // file on disk already holds what the other commit was made
+                // from. It stops only when a three-way comparison shows the
+                // staged version is missing lines the other commit added.
+                let staged_sha = mine.get(p).map(|(_, sha)| sha.as_str());
+                if staged_sha == on_disk(strategy, p).as_deref() {
+                    if lacks_their_lines(strategy, base.as_deref(), staged_sha, at_head.as_deref())
+                    {
+                        lacking.push(p.clone());
+                    }
                 } else {
                     moved.push(p.clone());
                 }
             }
-            if !moved.is_empty() {
+            if !moved.is_empty() || !lacking.is_empty() {
                 for p in &moved {
-                    let by = crate::git::git_output_with(
-                        strategy,
-                        &["log", "-1", "--format=%h %s", "--", &format!(":/{p}")],
-                    )
-                    .unwrap_or_default();
-                    eprintln!("nit:     {p}  (changed by {})", by.trim());
+                    // A staged removal cannot be added again: it is unstaged
+                    // and removed anew, which puts it on the new version.
+                    let how = if mine.contains_key(p) {
+                        "the file was edited after it was staged".to_string()
+                    } else {
+                        format!("staged for removal: `nit reset -- :/{p}`, then remove it again")
+                    };
+                    eprintln!(
+                        "nit:     {p}  (changed by {}; {how})",
+                        last_commit_of(strategy, p)
+                    );
+                }
+                for p in &lacking {
+                    eprintln!("{}", lacks_notice(strategy, p));
                 }
                 return Err(format!(
                     "{} path(s) were committed by someone else since this session staged \
-                     them. Look at the new version, then `nit add` them again",
-                    moved.len()
+                     them. Look at the new version, then `nit add` them again: that \
+                     commits the file as it then is",
+                    moved.len() + lacking.len()
                 )
                 .into());
             }
@@ -475,31 +564,134 @@ pub fn commit_lock() -> Res<std::fs::File> {
     Ok(f)
 }
 
-/// What changed between two listings of an index, recorded as staging.
-/// A path entering the record keeps the blob it had before (the CAS base);
-/// a path whose entry is back to that blob leaves the record.
-pub fn note_changes(
+/// Record that `touched` paths were staged just now, on HEAD as it is now.
+/// Each keeps HEAD's blob as its base (the compare-and-swap base), also when it
+/// was staged before on an older version: staging a path again is the session's
+/// word on the file as it is now. A path whose entry is back to HEAD's leaves
+/// the record.
+pub fn note_staging(
     meta: &mut Meta,
-    before: &BTreeMap<String, Entry>,
+    touched: &[String],
+    at_head: &BTreeMap<String, Entry>,
     after: &BTreeMap<String, Entry>,
 ) {
-    let mut changed: Vec<&String> = before
-        .keys()
-        .chain(after.keys())
-        .filter(|p| before.get(*p) != after.get(*p))
-        .collect();
-    changed.sort();
-    changed.dedup();
-    for p in changed {
-        let base = meta
-            .staged
-            .entry(p.clone())
-            .or_insert_with(|| before.get(p).map(|(_, sha)| sha.clone()))
-            .clone();
-        if after.get(p).map(|(_, sha)| sha.clone()) == base {
+    for p in touched {
+        if after.get(p) == at_head.get(p) {
             meta.staged.remove(p);
+        } else {
+            meta.staged
+                .insert(p.clone(), at_head.get(p).map(|(_, sha)| sha.clone()));
         }
     }
+}
+
+/// The index paths a `git add …` argument list names, by work-tree-root path.
+/// Empty for any other command.
+fn named_by_add(strategy: &GitStrategy, index: &Path, args: &[&str]) -> Vec<String> {
+    if args.first() != Some(&"add") {
+        return Vec::new();
+    }
+    let mut specs: Vec<&str> = Vec::new();
+    let mut all = false;
+    let mut only_paths = false;
+    for a in &args[1..] {
+        if only_paths {
+            specs.push(a);
+        } else if *a == "--" {
+            only_paths = true;
+        } else if matches!(*a, "-A" | "--all" | "-u" | "--update") {
+            all = true;
+        } else if !a.starts_with('-') {
+            specs.push(a);
+        }
+    }
+    if specs.is_empty() {
+        if !all {
+            return Vec::new();
+        }
+        specs.push(":/");
+    }
+    // From the caller's directory, as the `git add` itself ran.
+    let mut cmd = crate::git::git_command(strategy);
+    cmd.env("GIT_INDEX_FILE", index)
+        .args(["ls-files", "-z", "--full-name", "--"])
+        .args(&specs);
+    match cmd.output() {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
+            .split('\0')
+            .filter(|p| !p.is_empty())
+            .map(String::from)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The blob the file on disk would be staged as (`None`: no such file).
+fn on_disk(strategy: &GitStrategy, path: &str) -> Option<String> {
+    let full = crate::git::work_tree().join(path);
+    let meta = std::fs::symlink_metadata(&full).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let out = run_in(strategy, None, &["hash-object", "--", path]).ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+fn last_commit_of(strategy: &GitStrategy, path: &str) -> String {
+    crate::git::git_output_with(
+        strategy,
+        &["log", "-1", "--format=%h %s", "--", &format!(":/{path}")],
+    )
+    .unwrap_or_default()
+    .trim()
+    .to_string()
+}
+
+fn lacks_notice(strategy: &GitStrategy, path: &str) -> String {
+    format!(
+        "nit:     {path}  as staged is missing lines that {} added. \
+         `nit diff --cached -- :/{path}` shows what the commit would take out",
+        last_commit_of(strategy, path)
+    )
+}
+
+/// Does `mine` leave out something `theirs` added since `base`? True only on
+/// clear evidence: git's three-way merge of the two over `base` is clean and
+/// its result is not `mine`. A conflict, a binary file, or a side that added
+/// or removed the whole file says nothing either way.
+fn lacks_their_lines(
+    strategy: &GitStrategy,
+    base: Option<&str>,
+    mine: Option<&str>,
+    theirs: Option<&str>,
+) -> bool {
+    let (Some(base), Some(mine), Some(theirs)) = (base, mine, theirs) else {
+        return false;
+    };
+    let dir = Session::dir().join(format!("compare-{}", std::process::id()));
+    let verdict = (|| -> Option<bool> {
+        std::fs::create_dir_all(&dir).ok()?;
+        let mut files = Vec::new();
+        for (name, sha) in [("mine", mine), ("base", base), ("theirs", theirs)] {
+            let out = run_in(strategy, None, &["cat-file", "blob", sha]).ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let file = dir.join(name);
+            std::fs::write(&file, &out.stdout).ok()?;
+            files.push((file, out.stdout));
+        }
+        let merged = Command::new("git")
+            .args(["merge-file", "-p", "-q"])
+            .args(files.iter().map(|(f, _)| f))
+            .output()
+            .ok()?;
+        Some(merged.status.code() == Some(0) && merged.stdout != files[0].1)
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    verdict.unwrap_or(false)
 }
 
 fn start_time(pid: u32) -> String {
@@ -600,6 +792,25 @@ pub fn parse_ls_files(out: &str) -> BTreeMap<String, Entry> {
         .collect()
 }
 
+/// Mode and blob at a commit for the given paths (absent paths are left out).
+fn entries_at(strategy: &GitStrategy, rev: &str, paths: &[String]) -> Res<BTreeMap<String, Entry>> {
+    if paths.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut args = vec!["ls-tree", "-z", "-r", "--full-tree", rev, "--"];
+    args.extend(paths.iter().map(String::as_str));
+    let out = run_in(strategy, None, &args)?;
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .split('\0')
+        .filter_map(|rec| {
+            let (meta, path) = rec.split_once('\t')?;
+            let mut f = meta.split(' ');
+            let (mode, _kind, sha) = (f.next()?, f.next()?, f.next()?);
+            Some((path.to_string(), (mode.to_string(), sha.to_string())))
+        })
+        .collect())
+}
+
 /// Blobs at a commit for the given paths (absent paths are left out).
 fn blobs_at(strategy: &GitStrategy, rev: &str, paths: &[String]) -> Res<BTreeMap<String, String>> {
     if paths.is_empty() {
@@ -667,37 +878,57 @@ mod tests {
         ("100644".into(), sha.into())
     }
 
+    fn one(path: &str, sha: &str) -> BTreeMap<String, Entry> {
+        [(path.to_string(), e(sha))].into()
+    }
+
     #[test]
-    fn a_new_staged_path_keeps_its_old_blob_as_base_and_an_unstage_forgets_it() {
+    fn a_staged_path_keeps_heads_blob_as_base_and_an_unstage_forgets_it() {
         let mut meta = Meta::default();
-        let base: BTreeMap<String, Entry> = [("a".to_string(), e("old"))].into();
+        let head = one("a", "old");
         let staged: BTreeMap<String, Entry> =
             [("a".to_string(), e("new")), ("b".to_string(), e("b1"))].into();
-        note_changes(&mut meta, &base, &staged);
+        let touched = vec!["a".to_string(), "b".to_string()];
+        note_staging(&mut meta, &touched, &head, &staged);
         assert_eq!(meta.staged.get("a"), Some(&Some("old".to_string())));
-        assert_eq!(meta.staged.get("b"), Some(&None), "b did not exist before");
+        assert_eq!(meta.staged.get("b"), Some(&None), "b is not in HEAD");
 
-        note_changes(&mut meta, &staged, &base); // back as it was
+        note_staging(&mut meta, &touched, &head, &head); // back as HEAD has it
         assert!(meta.staged.is_empty(), "{:?}", meta.staged);
     }
 
     #[test]
     fn a_removal_is_staging() {
         let mut meta = Meta::default();
-        let before: BTreeMap<String, Entry> = [("gone".to_string(), e("x"))].into();
-        note_changes(&mut meta, &before, &BTreeMap::new());
+        let touched = vec!["gone".to_string()];
+        note_staging(&mut meta, &touched, &one("gone", "x"), &BTreeMap::new());
         assert_eq!(meta.staged.get("gone"), Some(&Some("x".to_string())));
     }
 
     #[test]
-    fn restaging_keeps_the_first_base() {
+    fn a_mode_change_alone_is_staging() {
         let mut meta = Meta::default();
-        let v0: BTreeMap<String, Entry> = [("a".to_string(), e("v0"))].into();
-        let v1: BTreeMap<String, Entry> = [("a".to_string(), e("v1"))].into();
-        let v2: BTreeMap<String, Entry> = [("a".to_string(), e("v2"))].into();
-        note_changes(&mut meta, &v0, &v1);
-        note_changes(&mut meta, &v1, &v2);
+        let touched = vec!["run".to_string()];
+        let exec: BTreeMap<String, Entry> =
+            [("run".to_string(), ("100755".to_string(), "x".to_string()))].into();
+        note_staging(&mut meta, &touched, &one("run", "x"), &exec);
+        assert_eq!(meta.staged.get("run"), Some(&Some("x".to_string())));
+    }
+
+    #[test]
+    fn staging_a_path_again_moves_its_base_to_head_as_it_is_now() {
+        // Until 2026-11-30 the first base was kept for good, so a path another
+        // session had committed since could never be committed by this one.
+        let mut meta = Meta::default();
+        let touched = vec!["a".to_string()];
+        note_staging(&mut meta, &touched, &one("a", "v0"), &one("a", "mine1"));
         assert_eq!(meta.staged.get("a"), Some(&Some("v0".to_string())));
+        // Another session commits v1; this one stages the path again.
+        note_staging(&mut meta, &touched, &one("a", "v1"), &one("a", "mine2"));
+        assert_eq!(meta.staged.get("a"), Some(&Some("v1".to_string())));
+        // Also when adding it again changed nothing in the index.
+        note_staging(&mut meta, &touched, &one("a", "v2"), &one("a", "mine2"));
+        assert_eq!(meta.staged.get("a"), Some(&Some("v2".to_string())));
     }
 
     #[test]

@@ -48,8 +48,14 @@ Under a lock (`~/.local/share/nit/commit.lock`, also held by `nit update` while 
 
 1. The paths: this session's staged paths, or the named subset (`nit commit -- <paths>`).
 2. **Path-level compare-and-swap**: for each path, the blob at the session's base must equal the
-   blob at HEAD now. If another commit changed that path since this session staged it, refuse and
-   name the path and the commit: stage it again on top of the new version. If HEAD now holds
+   blob at HEAD now. If another commit changed that path since this session staged it, the
+   commit still goes through when the staged blob is the file as it is on disk now: adding it
+   again would stage the same bytes, and the one shared work tree means the file on disk already
+   holds what the other commit was made from. It is refused, naming the path and the commit,
+   when the file was edited after staging, or when git's three-way merge of the staged and the
+   committed version over the base is clean and differs from what is staged (the staged version
+   is missing lines the other commit added). Staging the path again through nit moves its base
+   to HEAD as it is now, and says so when lines are still missing (§ Staging again, below). If HEAD now holds
    exactly what this session staged (the nightly committed the same always_commit file, say), it
    is no conflict: the path is dropped from the commit and the record, and a commit left with
    nothing to do is a quiet success.
@@ -68,6 +74,38 @@ Under a lock (`~/.local/share/nit/commit.lock`, also held by `nit update` while 
 
 **Amend**: allowed only when HEAD is this session's `last_commit` (and not on the remote, as
 before). Otherwise refused, naming whose commit HEAD is.
+
+## Staging again (2026-11-30)
+
+As built in October the base of a path was recorded once and never moved, so the refusal's own
+advice (*`nit add` them again*) could not work, and neither could `nit reset`: a path another
+session had committed stayed refused for as long as the session lived. It was met on 5, 12, 15,
+25 and 30 November and got around three ways (the record edited by hand, a fresh session
+identity, a raw `git commit` on the session's index, which left a staged revert in the shared
+index). The founding spec had named the outcome: *"Gates that block and instruct get bypassed"*
+(`design.md`), and two agents on one plain file were to get git's ordinary handling, *"No novel
+tooling"* (`requirements.md` AC-1.4).
+
+- **Staging a path through nit is the session's word on the file as it is now.** `nit add`,
+  `nit rm`, `nit mv`, path-form `nit reset` and `nit restore` set the base of every path they
+  change to HEAD's blob at that moment; `nit add` does so for every staged path it names, also
+  when it changes nothing in the index. A path whose entry equals HEAD's leaves the record.
+- **A commit does not ask for a re-add that would change nothing** (step 2 above).
+- **The notice.** When the base moves and the staged version is missing lines the other commit
+  added, `nit add` prints the path and that commit, and stages it anyway: the session may have
+  taken the lines out on purpose. The commit, which has no such explicit act behind it, refuses
+  in the same situation. Fredrik's pick, 2026-11-30 (*"With the notice"*).
+- **Weighed and left out.** Committing git's three-way merge: README's first principle is *No
+  auto-merge, ever*, and `git merge-file` reports a conflict on the commonest case, two sessions
+  adding lines at the same place, also when one version contains the other. Judging by a
+  two-way diff (*HEAD only adds to what is staged*): it restores a line the other commit deleted.
+- **The record is written in the same step as the index.** A commit that waited for the lock
+  while HEAD moved, and was then refused, had rebuilt the index on the new HEAD and left the
+  record naming the old one; the next command read every path committed in between as staged by
+  this session. `rebuild` now writes the record itself, and never takes up an index entry equal
+  to HEAD as staging.
+- **A mode change alone is staging.** Entries are compared as mode and blob; until now a
+  `chmod +x` staged by itself was dropped from the record and never committed.
 
 ## Session identity and lifetime
 

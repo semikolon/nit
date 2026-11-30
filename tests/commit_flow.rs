@@ -773,6 +773,284 @@ fn a_path_already_committed_exactly_as_staged_is_not_a_conflict() {
 }
 
 // ---------------------------------------------------------------------------
+// Staging a path again puts it on top of HEAD as it is now (2026-11-30).
+//
+// The refusal above told the session to `nit add` the path again, and that could
+// not work: the version a path was staged on was recorded once and never moved,
+// so re-adding, `nit reset` and `nit commit -- <path>` were all refused for as
+// long as the session lived (5, 12, 15, 25 and 30 November 2026).
+// ---------------------------------------------------------------------------
+
+/// A staged `x.txt` with A's line, then B's commit of the same file without it,
+/// and the work tree holding both, as two sessions editing one file leave it.
+fn b_commits_x_without_as_line(sb: &Sandbox) {
+    sb.base_commit(&[("x.txt", "one\ntwo\n")]);
+    sb.write("x.txt", "one\ntwo\nA's line\n");
+    sb.ok_as("A", &["add", "x.txt"]);
+    sb.write("x.txt", "B's line\none\ntwo\n");
+    sb.ok_as("B", &["add", "x.txt"]);
+    sb.ok_as("B", &["commit", "-m", "B's"]);
+    sb.write("x.txt", "B's line\none\ntwo\nA's line\n");
+}
+
+#[test]
+fn adding_a_path_again_after_another_sessions_commit_commits_it() {
+    let sb = Sandbox::new();
+    b_commits_x_without_as_line(&sb);
+    let refused = sb.nit_as("A", &["commit", "-m", "A's"]);
+    assert!(
+        !refused.status.success(),
+        "without the re-add it is still refused: {}",
+        said(&refused)
+    );
+    assert_eq!(sb.subject(), "B's");
+
+    sb.ok_as("A", &["add", "x.txt"]);
+    let commit = sb.nit_as("A", &["commit", "-m", "A's"]);
+
+    assert!(commit.status.success(), "{}", said(&commit));
+    assert_eq!(sb.subject(), "A's");
+    assert_eq!(sb.show("HEAD:x.txt"), "B's line\none\ntwo\nA's line\n");
+}
+
+#[test]
+fn a_staged_version_equal_to_the_file_on_disk_commits_without_adding_it_again() {
+    // 2026-11-30: another session committed the file with this session's hunks
+    // left out. What this session had staged was already the whole work-tree
+    // file, so adding it again would have staged the same bytes; the refusal
+    // asked for it anyway, and the re-add could not clear it.
+    let sb = Sandbox::new();
+    sb.base_commit(&[("x.txt", "one\ntwo\n")]);
+    let both = "B's line\none\ntwo\nA's line\n";
+    sb.write("x.txt", both);
+    sb.ok_as("A", &["add", "x.txt"]);
+    sb.write("x.txt", "B's line\none\ntwo\n");
+    sb.ok_as("B", &["add", "x.txt"]);
+    sb.ok_as("B", &["commit", "-m", "B's"]);
+    sb.write("x.txt", both);
+
+    let commit = sb.nit_as("A", &["commit", "-m", "A's"]);
+
+    assert!(commit.status.success(), "{}", said(&commit));
+    assert!(
+        !said(&commit).contains("missing lines"),
+        "{}",
+        said(&commit)
+    );
+    assert_eq!(sb.show("HEAD:x.txt"), both);
+}
+
+#[test]
+fn adding_a_path_again_counts_even_when_it_changes_nothing_in_the_index() {
+    // A file edited after staging is refused; put back as it was staged and
+    // added again, the add changes no index entry and still has to count.
+    let sb = Sandbox::new();
+    b_commits_x_without_as_line(&sb);
+    assert!(!sb.nit_as("A", &["commit", "-m", "A's"]).status.success());
+    sb.write("x.txt", "one\ntwo\nA's line\n");
+    sb.write("other.txt", "o\n");
+
+    sb.ok_as("A", &["add", "x.txt", "other.txt"]);
+    let commit = sb.nit_as("A", &["commit", "-m", "A's", "--", "other.txt"]);
+
+    assert!(commit.status.success(), "{}", said(&commit));
+    let record = fs::read_to_string(sb.home.join(".local/share/nit/sessions/A.json")).unwrap();
+    let head_blob = sb.git_ok(&["rev-parse", "HEAD:x.txt"]);
+    assert!(
+        record.contains(head_blob.trim()),
+        "x.txt is now staged on HEAD's version: {record}"
+    );
+}
+
+/// `x.txt` staged by A with a line at the end; B then commits a line at the
+/// top; the file on disk is left as A staged it, without B's line.
+fn the_file_on_disk_lost_bs_line(sb: &Sandbox) -> String {
+    let body = "1\n2\n3\n4\n5\n6\n7\n";
+    sb.base_commit(&[("x.txt", body)]);
+    let mine = format!("{body}A's line\n");
+    sb.write("x.txt", &mine);
+    sb.ok_as("A", &["add", "x.txt"]);
+    sb.write("x.txt", &format!("B's line\n{body}"));
+    sb.ok_as("B", &["add", "x.txt"]);
+    sb.ok_as("B", &["commit", "-m", "B's"]);
+    sb.write("x.txt", &mine);
+    mine
+}
+
+#[test]
+fn a_staged_version_missing_the_other_commits_lines_is_refused_and_named() {
+    let sb = Sandbox::new();
+    the_file_on_disk_lost_bs_line(&sb);
+
+    let refused = sb.nit_as("A", &["commit", "-m", "A's"]);
+
+    assert!(!refused.status.success(), "{}", said(&refused));
+    assert!(
+        said(&refused).contains("missing lines"),
+        "{}",
+        said(&refused)
+    );
+    assert!(said(&refused).contains("B's"), "{}", said(&refused));
+    assert_eq!(sb.subject(), "B's");
+}
+
+#[test]
+fn adding_such_a_path_again_says_what_is_missing_and_then_commits() {
+    let sb = Sandbox::new();
+    let mine = the_file_on_disk_lost_bs_line(&sb);
+    assert!(!sb.nit_as("A", &["commit", "-m", "A's"]).status.success());
+
+    let add = sb.ok_as("A", &["add", "x.txt"]);
+    assert!(add.contains("missing lines"), "{add}");
+    let commit = sb.nit_as("A", &["commit", "-m", "A's"]);
+
+    assert!(commit.status.success(), "{}", said(&commit));
+    assert_eq!(sb.show("HEAD:x.txt"), mine, "committed as staged");
+}
+
+#[test]
+fn a_staged_removal_of_a_path_another_session_committed_is_named_with_its_way_through() {
+    let sb = Sandbox::new();
+    sb.base_commit(&[("old.txt", "o\n")]);
+    sb.ok_as("A", &["rm", "--cached", "-q", "old.txt"]);
+    sb.write("old.txt", "o\nB's line\n");
+    sb.ok_as("B", &["add", "old.txt"]);
+    sb.ok_as("B", &["commit", "-m", "B's"]);
+
+    let refused = sb.nit_as("A", &["commit", "-m", "untrack"]);
+    assert!(!refused.status.success(), "{}", said(&refused));
+    assert!(said(&refused).contains("nit reset"), "{}", said(&refused));
+
+    sb.ok_as("A", &["reset", "-q", "--", "old.txt"]);
+    sb.ok_as("A", &["rm", "--cached", "-q", "old.txt"]);
+    let commit = sb.nit_as("A", &["commit", "-m", "untrack"]);
+    assert!(commit.status.success(), "{}", said(&commit));
+    assert!(sb.git_ok(&["ls-files", "old.txt"]).trim().is_empty());
+}
+
+#[test]
+fn a_mode_change_alone_is_committed() {
+    let sb = Sandbox::new();
+    sb.base_commit(&[("run.sh", "#!/bin/sh\n")]);
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(sb.home.join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    sb.ok_as("A", &["add", "run.sh"]);
+
+    let commit = sb.nit_as("A", &["commit", "-m", "make it runnable"]);
+
+    assert!(commit.status.success(), "{}", said(&commit));
+    assert!(
+        sb.git_ok(&["ls-tree", "HEAD", "run.sh"])
+            .starts_with("100755"),
+        "{}",
+        sb.git_ok(&["ls-tree", "HEAD", "run.sh"])
+    );
+}
+
+#[test]
+fn unstaging_a_path_another_session_committed_forgets_it() {
+    let sb = Sandbox::new();
+    b_commits_x_without_as_line(&sb);
+
+    sb.ok_as("A", &["reset", "-q", "--", "x.txt"]);
+
+    let staged = sb.ok_as("A", &["diff", "--cached", "--name-only"]);
+    assert!(staged.trim().is_empty(), "nothing is staged: {staged}");
+    // And staged afresh it commits, with no trace of the earlier refusal.
+    sb.ok_as("A", &["add", "x.txt"]);
+    let commit = sb.nit_as("A", &["commit", "-m", "A's"]);
+    assert!(commit.status.success(), "{}", said(&commit));
+    assert_eq!(sb.show("HEAD:x.txt"), "B's line\none\ntwo\nA's line\n");
+}
+
+#[test]
+fn a_path_committed_with_raw_git_from_the_session_index_can_be_committed_again() {
+    // The way through until 2026-11-30 was a raw `git commit` on the session's
+    // index. The session's next commit of the same path was then refused,
+    // naming that raw commit as someone else's.
+    let sb = Sandbox::new();
+    sb.base_commit(&[("x.txt", "v1\n")]);
+    sb.write("x.txt", "v2\n");
+    sb.ok_as("A", &["add", "x.txt"]);
+    let index = sb.ok_as("A", &["session-index"]);
+    let index = index.lines().last().unwrap().trim().to_string();
+    let raw = sb
+        .base("git")
+        .env("GIT_INDEX_FILE", &index)
+        .arg("--git-dir")
+        .arg(sb.repo())
+        .arg("--work-tree")
+        .arg(&sb.home)
+        .args(["commit", "-q", "-m", "raw"])
+        .output()
+        .unwrap();
+    assert!(raw.status.success(), "{}", said(&raw));
+
+    sb.write("x.txt", "v3\n");
+    sb.ok_as("A", &["add", "x.txt"]);
+    let commit = sb.nit_as("A", &["commit", "-m", "v3"]);
+
+    assert!(commit.status.success(), "{}", said(&commit));
+    assert_eq!(sb.show("HEAD:x.txt"), "v3\n");
+}
+
+#[test]
+fn a_refused_commit_does_not_make_what_landed_meanwhile_this_sessions() {
+    // A commit waits for the lock (a pull, or another session's commit, holds
+    // it), HEAD moves, and the commit is then refused. The session's index had
+    // been rebuilt on the new HEAD while its record still named the old one, so
+    // the next command read every path the other commits had changed as staged
+    // by this session, and a later commit would have reverted them.
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    let sb = Sandbox::new();
+    sb.base_commit(&[("x.txt", "one\n"), ("d.txt", "d1\n")]);
+    sb.write("x.txt", "one\nA's line\n");
+    sb.ok_as("A", &["add", "x.txt"]);
+
+    let lock_path = sb.home.join(".local/share/nit/commit.lock");
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    lock.lock().unwrap();
+    let mut waiting = sb
+        .base(env!("CARGO_BIN_EXE_nit"))
+        .env("NIT_SESSION_ANCHOR", "A")
+        .env("NIT_SESSION_STARTED", "t0")
+        .args(["commit", "-m", "A's"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut err = BufReader::new(waiting.stderr.take().unwrap());
+    let mut line = String::new();
+    while !line.contains("waiting for another nit commit") {
+        line.clear();
+        assert!(err.read_line(&mut line).unwrap() > 0, "nit never waited");
+    }
+    // What lands while A waits: the same file, and one A never touched.
+    sb.write("x.txt", "B's line\none\n");
+    sb.write("d.txt", "d2\n");
+    sb.git_ok(&["add", "x.txt", "d.txt"]);
+    sb.git_ok(&["commit", "-q", "-m", "B's"]);
+    sb.write("x.txt", "B's line\none\nA's line\n");
+    lock.unlock().unwrap();
+    let mut rest = String::new();
+    std::io::Read::read_to_string(&mut err, &mut rest).unwrap();
+    assert!(!waiting.wait().unwrap().success(), "refused: {rest}");
+
+    sb.write("d.txt", "d3\n");
+    sb.git_ok(&["add", "d.txt"]);
+    sb.git_ok(&["commit", "-q", "-m", "B's again"]);
+
+    let staged = sb.ok_as("A", &["diff", "--cached", "--name-only"]);
+    assert_eq!(staged.trim(), "x.txt", "only A's own path is A's");
+}
+
+// ---------------------------------------------------------------------------
 // The review gate asks only when a deployed file holds something to lose
 // (2026-10-18). Until then every source edit after a review blocked, and the
 // review a session wrote before a deploy outlived it, so the next commit of the
