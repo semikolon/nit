@@ -1,4 +1,4 @@
-# A private staging area per session — design (2026-10-18)
+# A private staging area per session — design
 
 **Status:** approved by Fredrik 2026-10-18 ("Go ahead"), built the same day: `src/session.rs`,
 `tests/commit_flow.rs` (the two-session, compare-and-swap, PID-reuse, adoption and partial-file
@@ -75,7 +75,7 @@ Under a lock (`~/.local/share/nit/commit.lock`, also held by `nit update` while 
 **Amend**: allowed only when HEAD is this session's `last_commit` (and not on the remote, as
 before). Otherwise refused, naming whose commit HEAD is.
 
-## Staging again (2026-11-30)
+## Staging again
 
 As built in October the base of a path was recorded once and never moved, so the refusal's own
 advice (*`nit add` them again*) could not work, and neither could `nit reset`: a path another
