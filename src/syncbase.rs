@@ -544,6 +544,107 @@ fn atomic_write(path: &PathBuf, content: &str) {
 // Tests
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Session-intent recording for index mutations
+//
+// `nit commit` commits only what THIS session recorded as staged. Anything
+// that stages without recording is therefore silently dropped from the commit
+// — which is what happened on 2026-08-27 when `nit mv` staged both halves of
+// a rename and the commit carried neither. These two live here, beside the
+// store they write, so EVERY staging path can use the same pair.
+//
+// `--no-renames` is load-bearing: with rename detection on (git's default)
+// a staged rename reports as ONE path (the new one), so the delete half is
+// invisible to both the session record and the commit pathspec, and the
+// commit lands as a spurious add with the deletion orphaned in the index.
+// ---------------------------------------------------------------------------
+
+/// Pure: split git's NUL-separated path list (`-z`).
+///
+/// `-z` is the only form in which git prints a path as its own bytes. Without
+/// it, a name holding a non-ASCII letter, a quote or a control character
+/// comes back C-quoted (`"r\303\244k.txt"`), and that string is not a path git
+/// takes back: as a pathspec it is refused outright, and with it the whole
+/// commit (2026-10-11).
+pub fn parse_nul_paths(output: &str) -> Vec<String> {
+    output
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .map(|p| p.to_string())
+        .collect()
+}
+
+/// Pure: undo git's C-quoting of a path (`"r\303\244k.txt"` → `räk.txt`).
+/// A string that is not wrapped in double quotes is returned as it is.
+pub fn unquote_c_path(path: &str) -> String {
+    let inner = match path
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+    {
+        Some(inner) if path.len() >= 2 => inner.as_bytes(),
+        _ => return path.to_string(),
+    };
+    let mut out: Vec<u8> = Vec::with_capacity(inner.len());
+    let mut i = 0;
+    while i < inner.len() {
+        if inner[i] != b'\\' || i + 1 >= inner.len() {
+            out.push(inner[i]);
+            i += 1;
+            continue;
+        }
+        let escaped = inner[i + 1];
+        let simple = match escaped {
+            b'a' => Some(0x07),
+            b'b' => Some(0x08),
+            b'f' => Some(0x0c),
+            b'n' => Some(b'\n'),
+            b'r' => Some(b'\r'),
+            b't' => Some(b'\t'),
+            b'v' => Some(0x0b),
+            b'"' | b'\\' => Some(escaped),
+            _ => None,
+        };
+        if let Some(byte) = simple {
+            out.push(byte);
+            i += 2;
+            continue;
+        }
+        let octal = inner.get(i + 1..i + 4).filter(|digits| {
+            digits.len() == 3
+                && digits[0] <= b'3'
+                && digits.iter().all(|d| (b'0'..=b'7').contains(d))
+        });
+        match octal {
+            Some(d) => {
+                out.push((d[0] - b'0') * 64 + (d[1] - b'0') * 8 + (d[2] - b'0'));
+                i += 4;
+            }
+            None => {
+                out.push(b'\\');
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+const STAGED_NAMES: [&str; 5] = ["diff", "--cached", "--name-only", "--no-renames", "-z"];
+
+/// Every staged path (work-tree-root-relative), as its real name.
+pub fn staged_paths(
+    strategy: &crate::config::GitStrategy,
+) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    crate::git::git_output_with(strategy, &STAGED_NAMES).map(|out| parse_nul_paths(&out))
+}
+
+/// Paths still in conflict in a merge that is under way.
+pub fn unmerged_paths(
+    strategy: &crate::config::GitStrategy,
+) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    crate::git::git_output_with(strategy, &["diff", "--name-only", "--diff-filter=U", "-z"])
+        .map(|out| parse_nul_paths(&out))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1093,105 +1194,4 @@ mod tests {
     }
 
     // ── Session-intent staged store (2026-05-17 keystone) ─────────────────
-}
-
-// ---------------------------------------------------------------------------
-// Session-intent recording for index mutations
-//
-// `nit commit` commits only what THIS session recorded as staged. Anything
-// that stages without recording is therefore silently dropped from the commit
-// — which is what happened on 2026-08-27 when `nit mv` staged both halves of
-// a rename and the commit carried neither. These two live here, beside the
-// store they write, so EVERY staging path can use the same pair.
-//
-// `--no-renames` is load-bearing: with rename detection on (git's default)
-// a staged rename reports as ONE path (the new one), so the delete half is
-// invisible to both the session record and the commit pathspec, and the
-// commit lands as a spurious add with the deletion orphaned in the index.
-// ---------------------------------------------------------------------------
-
-/// Pure: split git's NUL-separated path list (`-z`).
-///
-/// `-z` is the only form in which git prints a path as its own bytes. Without
-/// it, a name holding a non-ASCII letter, a quote or a control character
-/// comes back C-quoted (`"r\303\244k.txt"`), and that string is not a path git
-/// takes back: as a pathspec it is refused outright, and with it the whole
-/// commit (2026-10-11).
-pub fn parse_nul_paths(output: &str) -> Vec<String> {
-    output
-        .split('\0')
-        .filter(|p| !p.is_empty())
-        .map(|p| p.to_string())
-        .collect()
-}
-
-/// Pure: undo git's C-quoting of a path (`"r\303\244k.txt"` → `räk.txt`).
-/// A string that is not wrapped in double quotes is returned as it is.
-pub fn unquote_c_path(path: &str) -> String {
-    let inner = match path
-        .strip_prefix('"')
-        .and_then(|rest| rest.strip_suffix('"'))
-    {
-        Some(inner) if path.len() >= 2 => inner.as_bytes(),
-        _ => return path.to_string(),
-    };
-    let mut out: Vec<u8> = Vec::with_capacity(inner.len());
-    let mut i = 0;
-    while i < inner.len() {
-        if inner[i] != b'\\' || i + 1 >= inner.len() {
-            out.push(inner[i]);
-            i += 1;
-            continue;
-        }
-        let escaped = inner[i + 1];
-        let simple = match escaped {
-            b'a' => Some(0x07),
-            b'b' => Some(0x08),
-            b'f' => Some(0x0c),
-            b'n' => Some(b'\n'),
-            b'r' => Some(b'\r'),
-            b't' => Some(b'\t'),
-            b'v' => Some(0x0b),
-            b'"' | b'\\' => Some(escaped),
-            _ => None,
-        };
-        if let Some(byte) = simple {
-            out.push(byte);
-            i += 2;
-            continue;
-        }
-        let octal = inner.get(i + 1..i + 4).filter(|digits| {
-            digits.len() == 3
-                && digits[0] <= b'3'
-                && digits.iter().all(|d| (b'0'..=b'7').contains(d))
-        });
-        match octal {
-            Some(d) => {
-                out.push((d[0] - b'0') * 64 + (d[1] - b'0') * 8 + (d[2] - b'0'));
-                i += 4;
-            }
-            None => {
-                out.push(b'\\');
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-const STAGED_NAMES: [&str; 5] = ["diff", "--cached", "--name-only", "--no-renames", "-z"];
-
-/// Every staged path (work-tree-root-relative), as its real name.
-pub fn staged_paths(
-    strategy: &crate::config::GitStrategy,
-) -> Result<Vec<String>, Box<dyn std::error::Error>> {
-    crate::git::git_output_with(strategy, &STAGED_NAMES).map(|out| parse_nul_paths(&out))
-}
-
-/// Paths still in conflict in a merge that is under way.
-pub fn unmerged_paths(
-    strategy: &crate::config::GitStrategy,
-) -> Result<Vec<String>, Box<dyn std::error::Error>> {
-    crate::git::git_output_with(strategy, &["diff", "--name-only", "--diff-filter=U", "-z"])
-        .map(|out| parse_nul_paths(&out))
 }

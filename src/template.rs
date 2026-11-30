@@ -95,11 +95,7 @@ pub fn is_os_specific_path_skipped(target_rel: &str, current_os: &str) -> bool {
     let darwin_only = path.starts_with("Library/LaunchAgents/")
         || path.starts_with("Library/Application Support/");
 
-    if darwin_only && current_os != "darwin" {
-        return true;
-    }
-
-    false
+    darwin_only && current_os != "darwin"
 }
 
 /// Build a reverse lookup: target path → template source path

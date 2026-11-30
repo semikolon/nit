@@ -9,6 +9,15 @@
 
 ---
 
+## CI was red from 15 to 30 November 2026 and nobody saw it
+
+The Mac's Rust is Homebrew's 1.93; GitHub's runner uses the current stable (1.100 on 2026-11-30),
+whose clippy has lints the local one lacks. `needless_bool` in `src/template.rs` failed every run
+from 2026-11-15, while the same gates passed on the Mac before each push. Fixed 2026-11-30.
+- [ ] **Wanted: a push that learns CI's last verdict.** Either the Mac's toolchain follows stable
+  (a `brew upgrade rust`, which also changes what every other Rust project here is linted with),
+  or the push gate reads `gh run list --limit 1` and says when the last run on master failed.
+
 ## Removing a folder takes three tries (found 2026-11-23, moving the life-simulation record)
 
 `nit add -A -- <dir>` is refused (`unexpected argument '-A'`), so staging a folder's deletions has no flag; and
