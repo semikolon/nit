@@ -109,8 +109,8 @@ tooling"* (`requirements.md` AC-1.4).
 
 ## Staging only this session's lines (`nit add --mine`, `--with`)
 
-Asked for on 2026-12-01, after a session filled his screen with accounts of commit retries on files other
-sessions also edit. His words: *"I don't want to hear a wall of text about how it's going for you to commit a
+Fredrik's ruling, 2026-12-01: a session commits its own lines of a file other sessions also edit without
+hand-made staging and without reporting retries to him. His words: *"I don't want to hear a wall of text about how it's going for you to commit a
 file because different sessions have made different edits in the same files"*; and, on the proposal that nit
 stage only the lines a session wrote: *"Yes, please do all three"*, then *"I hope this doesn't conflict in any
 principled way with the original specs and dotfiles strategy etc, for nit?"*
@@ -121,7 +121,7 @@ text they hold. Code: `src/mine.rs`, `Session::stage_mine` and `restage_selectio
 
 **How the lines are told apart.** By the session's own tool calls in its Claude Code transcript
 (`~/.claude/sessions/<pid>.json` names the session, the transcript is under `~/.claude/projects`): an editing
-tool call gives exact added and removed lines; a shell command that names the file counts for a line when it
+tool call gives exact added and removed lines, and names the whole line when it replaced part of one; a shell command that names the file counts for a line when it
 holds the line, four fifths of its four-word runs, or the new part of a reworked line. Short lines (`}`, a blank
 line) go with their neighbours. Measured before building, against real commits of 2026-11-30: of 205 lines other
 sessions added to `dotfiles/TODO.md`, this session's transcript claimed none; of its own it missed only short
@@ -144,7 +144,8 @@ plus this session's lines.
 - *Two agents on one plain file: standard git handling, no novel tooling* (AC-1.4): the per-session index of
   2026-10-18 already left that, for the reasons at the top of this doc; this adds no further departure.
 
-**Where the rule is wrong, and what that costs.** It is text matching, so it is not exact. `--mine` writes only
+**Where the rule is wrong, and what that costs.** His question on the principle above: *"Is this
+bulletproof?"* No: it is text matching, so it is not exact. `--mine` writes only
 the session's index, never the work tree, so no error loses a line.
 - *It takes another session's line* when (a) this session's shell command for that file holds the line's text
   without having written it: a search for the line, or an edit script that uses the other session's uncommitted
@@ -157,9 +158,9 @@ the session's index, never the work tree, so no error loses a line.
   line, a regex replacement, a script written to a file and then run), or was written by a tool nit does not
   read. Cost: the line stays uncommitted; the count of lines left says so, and `--with <text>` takes it.
 - A removal is never staged without its replacement: where a change puts lines in and none is this session's,
-  a line it takes out is staged only on a record of the removal itself (an editing call, `--with`). The first
-  live run staged the removal of a line whose reworded version it could not attribute, which would have
-  committed the line's deletion.
+  a line it takes out is staged only on a record of the removal itself (an editing call, `--with`). Without
+  this rule the removal of a line was staged while its reworded version was left, which commits the line's
+  deletion.
 - An editing call that replaces part of a line names the whole line: the first and last line of its text count
   as pieces (16 characters or more) of the line that holds them.
 - A session that needs the exact result reads `nit diff --cached` before it commits.

@@ -8,7 +8,8 @@
 //!
 //! The evidence is the session's own tool calls, read from its Claude Code
 //! transcript (the drift queue reads the same files to say who edited what):
-//! - an editing tool call on the file gives the exact lines it added and removed;
+//! - an editing tool call on the file gives the exact lines it added and removed,
+//!   and names the whole line when it replaced part of one (`PART`);
 //! - a shell command that names the file and holds a changed line's text (a
 //!   Python or sed edit) counts when at least four fifths of the line's four-word
 //!   runs stand in the command. Measured on 2026-12-01 against real commits: of
@@ -19,6 +20,11 @@
 //! nit still calls no model and reads no other session's work: the rule is text
 //! matching, and what it leaves is said on stderr. `--with <text>` names lines by
 //! hand, for an agent whose transcript nit cannot read.
+//!
+//! A removal is never staged without its replacement: where a change puts lines
+//! in and none is the session's, a line it takes out needs a record of the
+//! removal itself. Where the rule is wrong and what that costs: the design doc,
+//! § Staging only this session's lines.
 //!
 //! What gets staged is always HEAD's version plus this session's lines as they
 //! stand in the work tree. The lines are remembered (the *selection*), so when
