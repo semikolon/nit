@@ -17,10 +17,10 @@ Wanted: `nit commit -- <dir>` takes the session's staged entries under that dire
 
 ## Staging and commit
 
-- [ ] **Darwin and Shannon take nit `234df5e` (`nit add --mine`, and the fix for the re-add refusal).** The Mac
+- [ ] **Darwin and Shannon take nit `f2c28d0` (`nit add --mine`, and the fix for the re-add refusal).** The Mac
   runs it, signed. Darwin takes it at its nightly sync: check with `ssh darwin nit --version`. Shannon is not on
   the network; its copy is staged on Darwin
-  (`~/.local/share/nit/prebuilt/nit-234df5e…-aarch64-unknown-linux-gnu`), so its `rebuild-nit` trigger fetches it
+  (`~/.local/share/nit/prebuilt/nit-f2c28d0…-aarch64-unknown-linux-gnu`), so its `rebuild-nit` trigger fetches it
   once Shannon reaches Darwin: check with `ssh shannon nit --version`. On the machine where the pin is
   committed, the commit alone does not rebuild nit (a commit of plain files runs no triggers): run
   `nit run rebuild-nit` there.
