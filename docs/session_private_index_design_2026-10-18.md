@@ -150,11 +150,18 @@ the session's index, never the work tree, so no error loses a line.
   without having written it: a search for the line, or an edit script that uses the other session's uncommitted
   line as its anchor; (b) this session once wrote a line with the same text; (c) the line is under 8 characters
   and stands next to one of this session's; (d) another session removed a line inside a stretch where every
-  added line is this session's. Cost: that line is committed in this session's commit, earlier than its writer
+  added line is this session's; (e) another session deleted, with nothing put in its place, a line this session
+  once wrote with a shell command. Cost: that line is committed in this session's commit, earlier than its writer
   meant, which is what `nit add <file>` does to every such line.
 - *It leaves this session's line* when the text was produced by code and stands in no tool call (a generated
   line, a regex replacement, a script written to a file and then run), or was written by a tool nit does not
   read. Cost: the line stays uncommitted; the count of lines left says so, and `--with <text>` takes it.
+- A removal is never staged without its replacement: where a change puts lines in and none is this session's,
+  a line it takes out is staged only on a record of the removal itself (an editing call, `--with`). The first
+  live run staged the removal of a line whose reworded version it could not attribute, which would have
+  committed the line's deletion.
+- An editing call that replaces part of a line names the whole line: the first and last line of its text count
+  as pieces (16 characters or more) of the line that holds them.
 - A session that needs the exact result reads `nit diff --cached` before it commits.
 
 ## Session identity and lifetime

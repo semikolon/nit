@@ -36,6 +36,10 @@ const SHORT: usize = 8;
 /// The share of a line's four-word runs a shell command must hold.
 const COVERAGE: f64 = 0.8;
 const RUN: usize = 4;
+/// An editing call may replace only part of a line, so the first and last line
+/// of its text can be pieces of a line. A piece this long or longer names the
+/// line that holds it.
+const PART: usize = 16;
 
 /// The lines of one file a session staged as its own, by their text.
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
@@ -53,6 +57,11 @@ pub struct Evidence {
     pub added: HashSet<String>,
     /// Lines an editing tool call took out of it.
     pub removed: HashSet<String>,
+    /// The first and last line of an edit's new text, which may be a piece of a
+    /// line: a changed line holding one is the session's.
+    pub added_parts: Vec<String>,
+    /// The same for the text an edit replaced.
+    pub removed_parts: Vec<String>,
     /// Shell commands naming the file, normalised (`normalize_command`).
     pub commands: Vec<String>,
     /// Text given with `--with`: a changed line holding one of these is taken.
@@ -204,6 +213,7 @@ impl Judge<'_> {
             Judge::Exact(sel) => sel.added.iter().any(|a| a == k),
             Judge::Evidence(ev) => {
                 ev.added.contains(k)
+                    || ev.added_parts.iter().any(|p| k.contains(p.as_str()))
                     || ev.with.iter().any(|w| k.contains(w.as_str()))
                     || in_commands(k, beside, &ev.commands)
             }
@@ -219,10 +229,26 @@ impl Judge<'_> {
             Judge::Exact(sel) => sel.removed.iter().any(|a| a == k),
             Judge::Evidence(ev) => {
                 ev.removed.contains(k)
+                    || ev.removed_parts.iter().any(|p| k.contains(p.as_str()))
                     || ev.with.iter().any(|w| k.contains(w.as_str()))
                     || in_commands(k, &[], &ev.commands)
             }
         })
+    }
+
+    /// Did the session take this line out, by a record of the removal itself? A
+    /// shell command that holds a line's text may be the one that wrote the line
+    /// earlier, so it does not count here.
+    fn removed_surely(&self, line: &str) -> bool {
+        let k = key(line);
+        match self {
+            Judge::Exact(sel) => sel.removed.iter().any(|a| a == k),
+            Judge::Evidence(ev) => {
+                ev.removed.contains(k)
+                    || ev.removed_parts.iter().any(|p| k.contains(p.as_str()))
+                    || ev.with.iter().any(|w| k.contains(w.as_str()))
+            }
+        }
     }
 
     /// A short line with no neighbour to go by: only an exact record of it counts.
@@ -298,9 +324,15 @@ pub fn derive(head: &str, work: &str, judge: &Judge) -> Derived {
 
         // Whoever wrote every line a change puts in also took out the lines it
         // replaced. Otherwise each removed line is judged by its own text.
+        // Where a change puts lines in and none of them is the session's, a line
+        // it takes out is dropped only on a record of that removal: staging the
+        // removal without its replacement would commit the line's deletion.
         let replaced_whole = !ins.is_empty() && add.iter().all(|a| *a);
+        let none_taken = !ins.is_empty() && !add.iter().any(|a| *a);
         let drop: Vec<bool> = if replaced_whole {
             vec![true; del.len()]
+        } else if none_taken {
+            del.iter().map(|l| judge.removed_surely(l)).collect()
         } else {
             let raw: Vec<Option<bool>> = del.iter().map(|l| judge.removed(l)).collect();
             if raw.iter().all(Option::is_none) {
@@ -380,9 +412,29 @@ fn names_file(command: &str, abs: &Path, home: &Path) -> bool {
     }
 }
 
+/// The first and last line of `text` that `other` lacks and that are long
+/// enough to name the line they are a piece of.
+fn parts(text: &str, other: &HashSet<&str>) -> Vec<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out: Vec<String> = Vec::new();
+    for l in [lines.first(), lines.last()].into_iter().flatten() {
+        let t = l.trim();
+        if t.len() >= PART && !other.contains(l) && !out.iter().any(|o| o == t) {
+            out.push(t.to_string());
+        }
+    }
+    out
+}
+
 fn note_edit(ev: &mut Evidence, old: &str, new: &str) {
     let old_lines: HashSet<&str> = old.lines().collect();
     let new_lines: HashSet<&str> = new.lines().collect();
+    // A replacement inside a file can start and end in the middle of a line; a
+    // whole file written (`old` empty) holds whole lines only.
+    if !old.is_empty() {
+        ev.added_parts.extend(parts(new, &old_lines));
+        ev.removed_parts.extend(parts(old, &new_lines));
+    }
     for l in new.lines().filter(|l| !old_lines.contains(l)) {
         ev.added.insert(l.to_string());
     }
@@ -552,6 +604,37 @@ mod tests {
         let d = derive(head, work, &Judge::Evidence(&ev));
         assert_eq!(d.text, work);
         assert_eq!((d.taken, d.left), (2, 0));
+    }
+
+    #[test]
+    fn an_edit_of_part_of_a_line_takes_the_whole_line() {
+        // The edit call of 2026-12-01 that showed the gap: its texts are the start of a long line.
+        let old = "- [ ] (2026-12-01, a stale fact; write it once the new nit is rolled out) **the canonical wrapper map**";
+        let new = "- [ ] (2026-12-01, a stale fact; the Mac runs the new nit, Darwin from its next nightly sync) **the canonical wrapper map**";
+        let rest = ": replace the partial staging phrase with the new command\n";
+        let head = format!("above\n{old}{rest}below\n");
+        let work = format!("above\n{new}{rest}below\n");
+        let ev = with_edit(old, new);
+        let d = derive(&head, &work, &Judge::Evidence(&ev));
+        assert_eq!(d.text, work);
+        assert_eq!((d.taken, d.left), (2, 0));
+    }
+
+    #[test]
+    fn a_removal_is_not_staged_without_the_line_that_replaced_it() {
+        // This session wrote the old line with a shell command, so the command holds its text.
+        // Another session reworded the line. Staging the removal alone would commit its deletion.
+        let head = "above\n- [ ] the queued line as this session first wrote it here\nbelow\n";
+        let work = "above\n- [ ] the queued line, reworded by somebody else since then\nbelow\n";
+        let ev = Evidence {
+            commands: vec![normalize_command(
+                "python3 - <<'EOF'\ns += '- [ ] the queued line as this session first wrote it here'\nEOF",
+            )],
+            ..Evidence::default()
+        };
+        let d = derive(head, work, &Judge::Evidence(&ev));
+        assert_eq!(d.text, head);
+        assert_eq!((d.taken, d.left), (0, 2));
     }
 
     #[test]
