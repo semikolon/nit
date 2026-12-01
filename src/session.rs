@@ -49,6 +49,10 @@ pub struct Meta {
     /// session-index) git apply --cached`) apart from commits made since.
     #[serde(default)]
     pub built_from: Option<String>,
+    /// Paths staged with `nit add --mine`: the lines this session took, by
+    /// their text, so they can be staged again when HEAD's version changes.
+    #[serde(default)]
+    pub selections: BTreeMap<String, crate::mine::Selection>,
 }
 
 /// One index entry: mode and blob.
@@ -217,11 +221,123 @@ impl Session {
         }
         std::fs::rename(&next, &index)?;
         meta.built_from = head(strategy);
+        self.restage_selections(strategy, meta)?;
         // The record goes to disk in the same step as the index it describes.
         // A commit that was refused after this rebuild used to leave the record
         // naming the HEAD before, and the next command then read every path
         // committed in between as staged by this session (2026-11-30).
         self.write_record(meta);
+        Ok(())
+    }
+
+    /// `nit add --mine`: stage HEAD's version of `rel` plus the lines of it the
+    /// evidence says this session wrote. Returns (changed lines taken, left).
+    pub fn stage_mine(
+        &self,
+        strategy: &GitStrategy,
+        rel: &str,
+        evidence: &crate::mine::Evidence,
+    ) -> Res<(usize, usize)> {
+        let mut meta = self.load();
+        self.rebuild(strategy, &mut meta)?;
+        let full = crate::git::work_tree().join(rel);
+        let work = std::fs::read_to_string(&full).map_err(|e| {
+            format!("{rel} cannot be read as text ({e}): lines are staged from a text file in the work tree")
+        })?;
+        let at_head = match head(strategy) {
+            Some(h) => entries_at(strategy, &h, &[rel.to_string()])?.remove(rel),
+            None => None,
+        };
+        let head_text = match &at_head {
+            Some((_, sha)) => blob_text(strategy, sha)?,
+            None => String::new(),
+        };
+        let d = crate::mine::derive(&head_text, &work, &crate::mine::Judge::Evidence(evidence));
+        if d.taken == 0 {
+            return Err(format!(
+                "none of the {} changed line(s) in {rel} are this session's, as far as its \
+                 transcript shows. Name them by a text they hold: `nit add --with <text> {rel}`",
+                d.left
+            )
+            .into());
+        }
+        let mode = at_head
+            .as_ref()
+            .map(|(m, _)| m.clone())
+            .unwrap_or_else(|| disk_mode(&full));
+        let sha = write_blob(strategy, rel, &d.text)?;
+        let entry: BTreeMap<String, Entry> = [(rel.to_string(), (mode, sha))].into();
+        copy_entries(strategy, &self.index_path(), &[rel.to_string()], &entry)?;
+        meta.staged
+            .insert(rel.to_string(), at_head.map(|(_, sha)| sha));
+        meta.selections.insert(rel.to_string(), d.selection);
+        self.save(&meta);
+        Ok((d.taken, d.left))
+    }
+
+    /// A path staged with `--mine` whose HEAD version another commit changed:
+    /// stage the same lines again on the new version, from the file as it is
+    /// now. Nothing is merged: the work tree is the one place every session
+    /// writes, so the staged version is always HEAD plus the lines this session
+    /// took, wherever they stand now. Lines that are in HEAD by now, or gone
+    /// from the file, simply have nothing left to stage.
+    fn restage_selections(&self, strategy: &GitStrategy, meta: &mut Meta) -> Res<()> {
+        if meta.selections.is_empty() {
+            return Ok(());
+        }
+        let Some(h) = head(strategy) else {
+            return Ok(());
+        };
+        let paths: Vec<String> = meta.selections.keys().cloned().collect();
+        let now = entries_at(strategy, &h, &paths)?;
+        let index = self.index_path();
+        for p in paths {
+            let Some(base) = meta.staged.get(&p).cloned() else {
+                meta.selections.remove(&p);
+                continue;
+            };
+            let at_head = now.get(&p).map(|(_, sha)| sha.clone());
+            if base == at_head {
+                continue;
+            }
+            let full = crate::git::work_tree().join(&p);
+            // A file gone or no longer text is left as staged: the commit says so.
+            let Ok(work) = std::fs::read_to_string(&full) else {
+                continue;
+            };
+            let head_text = match &at_head {
+                Some(sha) => blob_text(strategy, sha)?,
+                None => String::new(),
+            };
+            let selection = meta.selections[&p].clone();
+            let d = crate::mine::derive(&head_text, &work, &crate::mine::Judge::Exact(&selection));
+            if d.taken == 0 {
+                let back: BTreeMap<String, Entry> =
+                    now.get(&p).map(|e| (p.clone(), e.clone())).into_iter().collect();
+                copy_entries(strategy, &index, std::slice::from_ref(&p), &back)?;
+                meta.staged.remove(&p);
+                meta.selections.remove(&p);
+                eprintln!(
+                    "nit: {p}: this session's lines are in HEAD by now, or no longer in the \
+                     file; nothing is staged for it"
+                );
+            } else {
+                let mode = now
+                    .get(&p)
+                    .map(|(m, _)| m.clone())
+                    .unwrap_or_else(|| disk_mode(&full));
+                let sha = write_blob(strategy, &p, &d.text)?;
+                let entry: BTreeMap<String, Entry> = [(p.clone(), (mode, sha))].into();
+                copy_entries(strategy, &index, std::slice::from_ref(&p), &entry)?;
+                meta.staged.insert(p.clone(), at_head);
+                meta.selections.insert(p.clone(), d.selection);
+                eprintln!(
+                    "nit: {p}: another commit changed it; this session's {} line(s) are staged \
+                     again on the new version",
+                    d.taken
+                );
+            }
+        }
         Ok(())
     }
 
@@ -441,6 +557,7 @@ impl Session {
                 );
                 for p in &already {
                     eprintln!("nit:     {p}");
+                    meta.selections.remove(p);
                     meta.staged.remove(p);
                 }
                 scope.retain(|p| !already.contains(p));
@@ -511,6 +628,7 @@ impl Session {
 
         for p in &scope {
             meta.staged.remove(p);
+            meta.selections.remove(p);
         }
         meta.last_commit = Some(after.clone());
         // The index now matches the new commit for the paths just committed. Rebuilding against
@@ -576,6 +694,8 @@ pub fn note_staging(
     after: &BTreeMap<String, Entry>,
 ) {
     for p in touched {
+        // Staging the path whole, or unstaging it, ends a selection of its lines.
+        meta.selections.remove(p);
         if after.get(p) == at_head.get(p) {
             meta.staged.remove(p);
         } else {
@@ -868,6 +988,49 @@ fn copy_entries(
         .into());
     }
     Ok(())
+}
+
+/// A blob's content as text.
+fn blob_text(strategy: &GitStrategy, sha: &str) -> Res<String> {
+    let out = run_in(strategy, None, &["cat-file", "blob", sha])?;
+    if !out.status.success() {
+        return Err(format!("git cat-file failed for {sha}").into());
+    }
+    String::from_utf8(out.stdout).map_err(|_| "HEAD's version is not a text file".into())
+}
+
+/// Store text as a blob, as git would for a file at `rel`; returns its id.
+fn write_blob(strategy: &GitStrategy, rel: &str, text: &str) -> Res<String> {
+    let mut child = crate::git::git_command(strategy)
+        .current_dir(crate::git::work_tree())
+        .args(["hash-object", "-w", "--stdin", "--path", rel])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .ok_or("no stdin for git hash-object")?
+        .write_all(text.as_bytes())?;
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        return Err(format!(
+            "git hash-object failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        )
+        .into());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// The index mode of a file on disk that HEAD does not have.
+fn disk_mode(path: &Path) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let runnable = std::fs::metadata(path)
+        .map(|m| m.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false);
+    if runnable { "100755" } else { "100644" }.to_string()
 }
 
 #[cfg(test)]

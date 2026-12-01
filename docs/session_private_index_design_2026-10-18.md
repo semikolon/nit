@@ -107,6 +107,44 @@ tooling"* (`requirements.md` AC-1.4).
 - **A mode change alone is staging.** Entries are compared as mode and blob; until now a
   `chmod +x` staged by itself was dropped from the record and never committed.
 
+## Staging only this session's lines (`nit add --mine`, `--with`)
+
+Asked for on 2026-12-01, after a session filled his screen with accounts of commit retries on files other
+sessions also edit. His words: *"I don't want to hear a wall of text about how it's going for you to commit a
+file because different sessions have made different edits in the same files"*; and, on the proposal that nit
+stage only the lines a session wrote: *"Yes, please do all three"*, then *"I hope this doesn't conflict in any
+principled way with the original specs and dotfiles strategy etc, for nit?"*
+
+**What it is.** `nit add --mine <file>` stages HEAD's version of the file plus the lines this session wrote,
+and leaves the other sessions' lines in the work tree unstaged. `nit add --with <text> <file>` names lines by a
+text they hold. Code: `src/mine.rs`, `Session::stage_mine` and `restage_selections` in `src/session.rs`.
+
+**How the lines are told apart.** By the session's own tool calls in its Claude Code transcript
+(`~/.claude/sessions/<pid>.json` names the session, the transcript is under `~/.claude/projects`): an editing
+tool call gives exact added and removed lines; a shell command that names the file counts for a line when it
+holds the line, four fifths of its four-word runs, or the new part of a reworked line. Short lines (`}`, a blank
+line) go with their neighbours. Measured before building, against real commits of 2026-11-30: of 205 lines other
+sessions added to `dotfiles/TODO.md`, this session's transcript claimed none; of its own it missed only short
+lines and one reworked line, both of which have a rule since.
+
+**The selection.** The lines taken are stored by their text (`selections` in the session's record). When another
+commit changes the file before this session commits, `rebuild` stages the same lines again on the new version,
+from the file as it is on disk, so such a commit is not refused. Nothing is merged: the result is always HEAD
+plus this session's lines.
+
+**Does it fit nit's principles?** Checked against the founding spec and README:
+- *No auto-staging; each agent is accountable for exactly what it stages* (`design.md`): the session runs the
+  command, and it stages less than `nit add <file>` does, which takes other sessions' lines too.
+- *No interactive prompts*: this is git's own hunk staging (`git add -p`) without the prompt. Partial staging was
+  already supported through a raw command (§ The model), and asked for on 2026-09-30.
+- *No auto-merge, ever*: no two versions are combined; a selection is a filter on the work tree's own lines.
+- *nit gives evidence and makes no judgement, and calls no model* (drift steward ruling 2026-09-12): the one
+  place to watch. The rule is text matching with a fixed threshold, it reads only the asking session's own
+  transcript, and nit prints how many changed lines it took and left. A wrongly taken line can only be one whose
+  text stands in this session's own command for that file.
+- *Two agents on one plain file: standard git handling, no novel tooling* (AC-1.4): the per-session index of
+  2026-10-18 already left that, for the reasons at the top of this doc; this adds no further departure.
+
 ## Session identity and lifetime
 
 - The anchor is the existing process-tree walk (`get_session_anchor`); `NIT_SESSION_ANCHOR`

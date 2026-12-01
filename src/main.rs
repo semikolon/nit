@@ -10,6 +10,7 @@ mod drift_queue;
 mod drift_triage;
 mod encrypt;
 mod git;
+mod mine;
 mod permissions;
 mod pick;
 mod pull_gate;
@@ -47,6 +48,17 @@ enum NitCommand {
         /// Files to stage (template targets redirect to source)
         #[arg(required = true)]
         paths: Vec<String>,
+        /// Stage only the lines this session wrote, read from its Claude Code
+        /// transcript, and leave other sessions' lines in the file unstaged.
+        /// When another commit changes the file first, the same lines are
+        /// staged again on the new version.
+        #[arg(long)]
+        mine: bool,
+        /// Stage only the changed lines that hold this text (repeatable): for
+        /// lines `--mine` cannot attribute, or an agent whose transcript nit
+        /// does not read.
+        #[arg(long = "with", value_name = "TEXT")]
+        with: Vec<String>,
     },
 
     /// Render + deploy templates locally (no commit)
@@ -399,7 +411,13 @@ fn main() -> ExitCode {
 
 fn run_command(cmd: NitCommand, config: &NitConfig) -> Result<(), Box<dyn std::error::Error>> {
     match cmd {
-        NitCommand::Add { paths } => cmd_add(&paths, config),
+        NitCommand::Add { paths, mine, with } => {
+            if mine || !with.is_empty() {
+                cmd_add_mine(&paths, mine, &with, config)
+            } else {
+                cmd_add(&paths, config)
+            }
+        }
         NitCommand::Apply { file, force_drift } => cmd_apply(file.as_deref(), force_drift, config),
         NitCommand::Pick {
             file,
@@ -700,6 +718,86 @@ fn cmd_add(paths: &[String], config: &NitConfig) -> Result<(), Box<dyn std::erro
         }
     }
 
+    match refused {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// `nit add --mine <file>` and `nit add --with <text> <file>`: stage only this
+/// session's lines of a file other sessions also edit (`src/mine.rs`).
+fn cmd_add_mine(
+    paths: &[String],
+    from_transcript: bool,
+    with: &[String],
+    config: &NitConfig,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let strategy = config.git_strategy();
+    if merge_in_progress(strategy) {
+        return Err(
+            "a merge is under way, and git keeps it in the shared index: conclude it first".into(),
+        );
+    }
+    let session = session::Session::current();
+    session.adopt_old_staging(strategy);
+    let home = git::work_tree();
+    let transcripts = if from_transcript {
+        mine::session_transcripts(&session.id, &home)
+    } else {
+        Vec::new()
+    };
+    if from_transcript && transcripts.is_empty() && with.is_empty() {
+        return Err(
+            "no transcript was found for this session (nit reads Claude Code's). Name your \
+             lines by a text they hold: `nit add --with <text> <file>`"
+                .into(),
+        );
+    }
+    let mappings = template::discover_templates(config);
+    let target_to_source = template::build_target_to_source_map(&mappings);
+    let mut refused: Option<Box<dyn std::error::Error>> = None;
+    for path_str in paths {
+        let resolved = resolve_path(path_str);
+        if template::resolve_template_target(&resolved, &target_to_source).is_some() {
+            refused.get_or_insert(
+                format!(
+                    "{} is written by a template: stage lines of its source instead",
+                    resolved.display()
+                )
+                .into(),
+            );
+            continue;
+        }
+        let Ok(rel) = resolved.strip_prefix(&home) else {
+            refused
+                .get_or_insert(format!("{} is outside the work tree", resolved.display()).into());
+            continue;
+        };
+        let rel = rel.to_string_lossy().to_string();
+        let evidence = mine::evidence(&transcripts, &resolved, &home, with);
+        if evidence.is_empty() {
+            refused.get_or_insert(
+                format!(
+                    "this session's transcript shows no edit of {rel}. Name your lines by a \
+                     text they hold: `nit add --with <text> {rel}`"
+                )
+                .into(),
+            );
+            continue;
+        }
+        match session.stage_mine(strategy, &rel, &evidence) {
+            Ok((taken, 0)) => eprintln!(
+                "nit: staged {taken} changed line(s) of {rel}: every change in it is this session's"
+            ),
+            Ok((taken, left)) => eprintln!(
+                "nit: staged {taken} changed line(s) of {rel} as this session's; {left} other \
+                 changed line(s) left unstaged"
+            ),
+            Err(e) => {
+                refused.get_or_insert(e);
+            }
+        }
+    }
     match refused {
         Some(e) => Err(e),
         None => Ok(()),
