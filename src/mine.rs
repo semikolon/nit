@@ -361,7 +361,10 @@ fn spellings(abs: &Path, home: &Path) -> Vec<String> {
 }
 
 fn names_file(command: &str, abs: &Path, home: &Path) -> bool {
-    if spellings(abs, home).iter().any(|s| command.contains(s.as_str())) {
+    if spellings(abs, home)
+        .iter()
+        .any(|s| command.contains(s.as_str()))
+    {
         return true;
     }
     // `cd ~/dir && python3 … 'file.py'`: the file by its name, the folder by a path.
@@ -475,7 +478,11 @@ pub fn session_transcripts(session_id: &str, home: &Path) -> Vec<PathBuf> {
     let Some(sid) = std::fs::read_to_string(record)
         .ok()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| v.get("sessionId").and_then(|s| s.as_str()).map(String::from))
+        .and_then(|v| {
+            v.get("sessionId")
+                .and_then(|s| s.as_str())
+                .map(String::from)
+        })
     else {
         return Vec::new();
     };
@@ -522,7 +529,8 @@ mod tests {
     #[test]
     fn of_two_sessions_lines_added_side_by_side_only_this_ones_are_taken() {
         let head = "- [ ] an older item\n";
-        let work = "- [ ] an older item\n- [ ] the other session's item\n- [ ] this session's item\n";
+        let work =
+            "- [ ] an older item\n- [ ] the other session's item\n- [ ] this session's item\n";
         let ev = with_edit("", "- [ ] this session's item");
         let d = derive(head, work, &Judge::Evidence(&ev));
         assert_eq!(d.text, "- [ ] an older item\n- [ ] this session's item\n");
@@ -629,7 +637,10 @@ mod tests {
     fn a_command_is_read_as_the_text_it_writes() {
         let command = "line = (\"- [ ] **a rebuilt nit is a \"\n        \"new binary to the guard**\")\ns = s.replace(a, a + \\\"quoted\\\")";
         let n = normalize_command(command);
-        assert!(n.contains("a rebuilt nit is a new binary to the guard"), "{n}");
+        assert!(
+            n.contains("a rebuilt nit is a new binary to the guard"),
+            "{n}"
+        );
         assert!(n.contains("a + \"quoted\""), "{n}");
     }
 
@@ -667,6 +678,10 @@ mod tests {
         assert!(ev.removed.contains("old wording"));
         assert!(!ev.added.contains("a line in another file"));
         assert_eq!(ev.commands.len(), 1);
-        assert!(in_commands("a line appended by a script", &[], &ev.commands));
+        assert!(in_commands(
+            "a line appended by a script",
+            &[],
+            &ev.commands
+        ));
     }
 }

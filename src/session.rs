@@ -312,8 +312,11 @@ impl Session {
             let selection = meta.selections[&p].clone();
             let d = crate::mine::derive(&head_text, &work, &crate::mine::Judge::Exact(&selection));
             if d.taken == 0 {
-                let back: BTreeMap<String, Entry> =
-                    now.get(&p).map(|e| (p.clone(), e.clone())).into_iter().collect();
+                let back: BTreeMap<String, Entry> = now
+                    .get(&p)
+                    .map(|e| (p.clone(), e.clone()))
+                    .into_iter()
+                    .collect();
                 copy_entries(strategy, &index, std::slice::from_ref(&p), &back)?;
                 meta.staged.remove(&p);
                 meta.selections.remove(&p);

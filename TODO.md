@@ -17,11 +17,10 @@ Wanted: `nit commit -- <dir>` takes the session's staged entries under that dire
 
 ## Staging and commit
 
-- [ ] **Finish `nit add --mine`** (built 2026-12-01 in `src/mine.rs`, `src/session.rs`, `src/main.rs`; unit tests
-  pass; design doc § Staging only this session's lines). Left: end-to-end tests in `tests/commit_flow.rs` with a
-  transcript fixture copied from a real session (`NIT_SESSION_TRANSCRIPT` names it; rewrite its home path into the
-  sandbox); one run on the real repo; gates; README line; commit and push. Then the rollout (pin in dotfiles,
-  `nit run rebuild-nit` on the Mac) needs Fredrik's OK.
+- [ ] **Roll out `nit add --mine`** (built and tested 2026-12-01; design doc § Staging only this session's
+  lines). Needs Fredrik's OK: move `~/dotfiles/.nit-version` to the new commit, `nit run rebuild-nit` on the
+  Mac, Darwin and Shannon at their nightly sync. Until then the built copy is `target/debug/nit` here. After the
+  rollout the global CLAUDE.md's wrapper map gets the row (queued in `~/dotfiles/TODO.md`).
 - [ ] **nit keeps its identity across rebuilds** (his yes 2026-12-01): `rebuild-nit.sh` in dotfiles signs the
   installed nit with `sign-local <binary> nit` on a Mac, and `~/.claude/hooks/dialog-guard` stops treating a
   rebuilt program as new when it is signed with a certificate and that identity was first seen over 24 hours

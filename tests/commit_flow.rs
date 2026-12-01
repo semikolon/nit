@@ -1200,3 +1200,169 @@ fn a_file_nit_never_wrote_is_shown_before_it_is_replaced() {
         "the replaced content is kept as a diff"
     );
 }
+
+// ---------------------------------------------------------------------------
+// `nit add --mine`: only this session's lines of a file other sessions also edit
+// (2026-12-01, src/mine.rs).
+//
+// The transcript row and the line are real: a Python edit this session ran on a
+// shared TODO file on 2026-11-30, as Claude Code recorded it, and the line it
+// wrote. Only the home path was replaced.
+// ---------------------------------------------------------------------------
+
+const TODO: &str = "dotfiles/TODO.md";
+
+fn real_line() -> String {
+    fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/mine_line.txt"
+    ))
+    .unwrap()
+}
+
+/// The real transcript, with its home path pointing into the sandbox.
+fn real_transcript(sb: &Sandbox) -> PathBuf {
+    let raw = fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/mine_transcript.jsonl"
+    ))
+    .unwrap();
+    let path = sb.home.join("transcript.jsonl");
+    fs::write(&path, raw.replace("{HOME}", &sb.home.to_string_lossy())).unwrap();
+    path
+}
+
+fn nit_with_transcript(sb: &Sandbox, session: &str, transcript: &Path, args: &[&str]) -> Output {
+    sb.base(env!("CARGO_BIN_EXE_nit"))
+        .env("NIT_SESSION_ANCHOR", session)
+        .env("NIT_SESSION_STARTED", "t0")
+        .env("NIT_SESSION_TRANSCRIPT", transcript)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+/// A shared file with this session's real line and another session's line, both uncommitted.
+fn shared_file_with_two_sessions_lines(sb: &Sandbox) -> (String, String) {
+    let head = "# TODO\n\n- [ ] an item that is in HEAD already\n";
+    sb.base_commit(&[(TODO, head)]);
+    let theirs = "- [ ] another session's unfinished item, not to be committed by this one\n";
+    let mine = real_line();
+    sb.write(TODO, &format!("{head}{theirs}{mine}"));
+    (format!("{head}{mine}"), format!("{head}{theirs}{mine}"))
+}
+
+#[test]
+fn add_mine_stages_only_the_lines_this_session_wrote() {
+    let sb = Sandbox::new();
+    let (head_plus_mine, on_disk) = shared_file_with_two_sessions_lines(&sb);
+    let t = real_transcript(&sb);
+
+    let add = nit_with_transcript(&sb, "A", &t, &["add", "--mine", TODO]);
+    assert!(add.status.success(), "{}", said(&add));
+    assert!(
+        said(&add).contains("1 other changed line(s) left"),
+        "{}",
+        said(&add)
+    );
+    let commit = nit_with_transcript(&sb, "A", &t, &["commit", "-m", "A's line"]);
+
+    assert!(commit.status.success(), "{}", said(&commit));
+    assert_eq!(sb.show(&format!("HEAD:{TODO}")), head_plus_mine);
+    assert_eq!(
+        fs::read_to_string(sb.home.join(TODO)).unwrap(),
+        on_disk,
+        "the work tree keeps both sessions' lines"
+    );
+}
+
+#[test]
+fn lines_staged_with_mine_survive_another_sessions_commit_of_the_same_file() {
+    let sb = Sandbox::new();
+    let (_, on_disk) = shared_file_with_two_sessions_lines(&sb);
+    let t = real_transcript(&sb);
+    let add = nit_with_transcript(&sb, "A", &t, &["add", "--mine", TODO]);
+    assert!(add.status.success(), "{}", said(&add));
+
+    // The other session commits its own line of the same file first.
+    sb.ok_as(
+        "B",
+        &["add", "--with", "another session's unfinished item", TODO],
+    );
+    sb.ok_as("B", &["commit", "-m", "B's line"]);
+    assert!(
+        !sb.show(&format!("HEAD:{TODO}"))
+            .contains("canonical wrapper map")
+    );
+
+    let commit = nit_with_transcript(&sb, "A", &t, &["commit", "-m", "A's line"]);
+
+    assert!(commit.status.success(), "no refusal: {}", said(&commit));
+    assert!(
+        said(&commit).contains("staged again on the new version"),
+        "{}",
+        said(&commit)
+    );
+    assert_eq!(
+        sb.show(&format!("HEAD:{TODO}")),
+        on_disk,
+        "HEAD holds both lines"
+    );
+    assert_eq!(sb.subject(), "A's line");
+}
+
+#[test]
+fn add_mine_says_so_when_the_session_wrote_none_of_the_changes() {
+    let sb = Sandbox::new();
+    sb.base_commit(&[(TODO, "# TODO\n")]);
+    sb.write(
+        TODO,
+        "# TODO\n- [ ] a line some other session wrote, whole and long enough\n",
+    );
+    let t = real_transcript(&sb);
+
+    let add = nit_with_transcript(&sb, "A", &t, &["add", "--mine", TODO]);
+
+    assert!(!add.status.success(), "{}", said(&add));
+    assert!(said(&add).contains("--with"), "{}", said(&add));
+    let staged = nit_with_transcript(&sb, "A", &t, &["diff", "--cached", "--name-only"]);
+    assert!(
+        said(&staged).trim().is_empty(),
+        "nothing is staged: {}",
+        said(&staged)
+    );
+}
+
+#[test]
+fn add_mine_without_a_transcript_names_the_other_way() {
+    let sb = Sandbox::new();
+    sb.base_commit(&[(TODO, "# TODO\n")]);
+    sb.write(TODO, "# TODO\n- [ ] a line\n");
+
+    let add = sb.nit_as("A", &["add", "--mine", TODO]);
+
+    assert!(!add.status.success(), "{}", said(&add));
+    assert!(said(&add).contains("no transcript"), "{}", said(&add));
+}
+
+#[test]
+fn adding_the_file_whole_after_mine_takes_everything() {
+    let sb = Sandbox::new();
+    let (_, on_disk) = shared_file_with_two_sessions_lines(&sb);
+    let t = real_transcript(&sb);
+    assert!(
+        nit_with_transcript(&sb, "A", &t, &["add", "--mine", TODO])
+            .status
+            .success()
+    );
+
+    assert!(
+        nit_with_transcript(&sb, "A", &t, &["add", TODO])
+            .status
+            .success()
+    );
+    let commit = nit_with_transcript(&sb, "A", &t, &["commit", "-m", "the whole file"]);
+
+    assert!(commit.status.success(), "{}", said(&commit));
+    assert_eq!(sb.show(&format!("HEAD:{TODO}")), on_disk);
+}
