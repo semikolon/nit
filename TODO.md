@@ -17,27 +17,17 @@ Wanted: `nit commit -- <dir>` takes the session's staged entries under that dire
 
 ## Staging and commit
 
-- [ ] **Roll out `nit add --mine`** (built and tested 2026-12-01; design doc § Staging only this session's
-  lines). Needs Fredrik's OK: move `~/dotfiles/.nit-version` to the new commit, `nit run rebuild-nit` on the
-  Mac, Darwin and Shannon at their nightly sync. Until then the built copy is `target/debug/nit` here. After the
-  rollout the global CLAUDE.md's wrapper map gets the row (queued in `~/dotfiles/TODO.md`).
-- [ ] **nit keeps its identity across rebuilds** (his yes 2026-12-01): `rebuild-nit.sh` in dotfiles signs the
-  installed nit with `sign-local <binary> nit` on a Mac, and `~/.claude/hooks/dialog-guard` stops treating a
-  rebuilt program as new when it is signed with a certificate and that identity was first seen over 24 hours
-  ago (a small state file of identities). Sign the installed nit once, through `when-idle`.
-- [ ] **The output-style rule he approved 2026-12-01** goes on `~/dotfiles/TODO.md` § Waiting for the output
-  style's next write, with its evidence entry: *"A turn started by a background job's notification replies `...`
-  when nothing needs him. Commits, pushes and retries of my own work are never narrated; a failure that needs him
-  gets one line."* His words: *"This is a lot of text about your progress on committing files, which is not worth
-  my time"*; *"It's detracting from the meaningful decisions I have to make, which are about actual behavior,
-  user experience, concepts and whatnot."*
-
-- [ ] **Shannon takes the fix for the re-add refusal at its first sync.** The Mac and Darwin run `993659d`
-  (pin moved in dotfiles `b152cc5b`). Shannon was not on the network when it was rolled out; its copy is
-  staged on Darwin (`~/.local/share/nit/prebuilt/nit-993659d…-aarch64-unknown-linux-gnu`), so its
-  `rebuild-nit` trigger fetches it once Shannon reaches Darwin. Check with `ssh shannon nit --version`.
-  On the machine where the pin is committed, the commit alone does not rebuild nit (a commit of plain
-  files runs no triggers): run `nit run rebuild-nit` there.
+- [ ] **Darwin and Shannon take nit `234df5e` (`nit add --mine`, and the fix for the re-add refusal).** The Mac
+  runs it, signed. Darwin takes it at its nightly sync: check with `ssh darwin nit --version`. Shannon is not on
+  the network; its copy is staged on Darwin
+  (`~/.local/share/nit/prebuilt/nit-234df5e…-aarch64-unknown-linux-gnu`), so its `rebuild-nit` trigger fetches it
+  once Shannon reaches Darwin: check with `ssh shannon nit --version`. On the machine where the pin is
+  committed, the commit alone does not rebuild nit (a commit of plain files runs no triggers): run
+  `nit run rebuild-nit` there.
+- [ ] **`nit add --mine` takes another session's line that this session's command only quotes** (a search for
+  it, or an edit script anchored on it; design doc § Staging only this session's lines, *Where the rule is
+  wrong*). Wanted: a rule that tells a command that writes a line from one that only names it. Until then the
+  cost is that line committed early.
 - [ ] **A refusal should now always name a real edit.** `nit commit` refuses a path another commit
   changed only when the file was edited after staging, or the staged version is missing lines that
   commit added (design doc § Staging again). A refusal on a path whose staged version equals the file

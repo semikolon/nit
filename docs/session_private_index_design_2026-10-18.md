@@ -140,10 +140,22 @@ plus this session's lines.
 - *No auto-merge, ever*: no two versions are combined; a selection is a filter on the work tree's own lines.
 - *nit gives evidence and makes no judgement, and calls no model* (drift steward ruling 2026-09-12): the one
   place to watch. The rule is text matching with a fixed threshold, it reads only the asking session's own
-  transcript, and nit prints how many changed lines it took and left. A wrongly taken line can only be one whose
-  text stands in this session's own command for that file.
+  transcript, and nit prints how many changed lines it took and left.
 - *Two agents on one plain file: standard git handling, no novel tooling* (AC-1.4): the per-session index of
   2026-10-18 already left that, for the reasons at the top of this doc; this adds no further departure.
+
+**Where the rule is wrong, and what that costs.** It is text matching, so it is not exact. `--mine` writes only
+the session's index, never the work tree, so no error loses a line.
+- *It takes another session's line* when (a) this session's shell command for that file holds the line's text
+  without having written it: a search for the line, or an edit script that uses the other session's uncommitted
+  line as its anchor; (b) this session once wrote a line with the same text; (c) the line is under 8 characters
+  and stands next to one of this session's; (d) another session removed a line inside a stretch where every
+  added line is this session's. Cost: that line is committed in this session's commit, earlier than its writer
+  meant, which is what `nit add <file>` does to every such line.
+- *It leaves this session's line* when the text was produced by code and stands in no tool call (a generated
+  line, a regex replacement, a script written to a file and then run), or was written by a tool nit does not
+  read. Cost: the line stays uncommitted; the count of lines left says so, and `--with <text>` takes it.
+- A session that needs the exact result reads `nit diff --cached` before it commits.
 
 ## Session identity and lifetime
 
