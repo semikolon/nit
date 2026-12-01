@@ -17,18 +17,13 @@ Wanted: `nit commit -- <dir>` takes the session's staged entries under that dire
 
 ## Staging and commit
 
-- [ ] **Darwin and Shannon take nit `f2c28d0` (`nit add --mine`, and the fix for the re-add refusal).** The Mac
-  runs it, signed. Darwin takes it at its nightly sync: check with `ssh darwin nit --version`. Shannon is not on
-  the network; its copy is staged on Darwin
-  (`~/.local/share/nit/prebuilt/nit-f2c28d0…-aarch64-unknown-linux-gnu`), so its `rebuild-nit` trigger fetches it
+- [ ] **Darwin and Shannon take nit `1b8ce4f` (`nit add --mine`, the fix for the re-add refusal, and a file
+  whose mode alone changed no longer called `stale`).** The Mac runs it, signed. Darwin takes it at its nightly
+  sync: check with `ssh darwin nit --version`. Shannon is not on the network; its copy is staged on Darwin
+  (`~/.local/share/nit/prebuilt/nit-1b8ce4f…-aarch64-unknown-linux-gnu`), so its `rebuild-nit` trigger fetches it
   once Shannon reaches Darwin: check with `ssh shannon nit --version`. On the machine where the pin is
   committed, the commit alone does not rebuild nit (a commit of plain files runs no triggers): run
   `nit run rebuild-nit` there.
-- [ ] **No machine yet runs the fix for a file whose mode alone changed.** Such a file (a script made
-  executable after its commit) was called `stale`, and `nit discard` restored it to HEAD, which undid the mode.
-  Fixed in the repo (`DriftKind::ModeOnly`, verdict `mode`, the discard refuses); the installed nit `f2c28d0`
-  still says `stale`. Rolling it out needs Fredrik's OK: pin the fix's commit in `~/dotfiles/.nit-version`,
-  `nit run rebuild-nit` on the Mac, stage Shannon's copy on Darwin (`~/dotfiles/scripts/stage-nit-prebuilt.sh`).
 - [ ] **`nit add --mine` takes another session's line that this session's command only quotes** (a search for
   it, or an edit script anchored on it; design doc § Staging only this session's lines, *Where the rule is
   wrong*). Wanted: a rule that tells a command that writes a line from one that only names it. Until then the
