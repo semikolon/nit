@@ -665,6 +665,7 @@ pub fn build(config: &NitConfig) -> Queue {
             let (verdict, stale_commit) = match &t.kind {
                 DriftKind::Stale { commit, .. } => ("stale", Some(commit.clone())),
                 DriftKind::Unique => ("new", None),
+                DriftKind::ModeOnly => ("mode", None),
                 DriftKind::Deleted => ("deleted", None),
                 DriftKind::Unknown => ("undetermined", None),
             };

@@ -229,6 +229,28 @@ fn a_file_name_with_non_ascii_letters_is_committed() {
 }
 
 #[test]
+fn a_file_only_made_executable_is_not_stale_and_discard_leaves_it_executable() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new();
+    sb.write("bin/tool", "#!/bin/sh\necho hi\n");
+    assert!(sb.nit(&["add", "bin/tool"]).status.success());
+    assert!(sb.nit(&["commit", "-m", "a tool"]).status.success());
+    let path = sb.home.join("bin/tool");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out = sb.nit(&["discard", "bin/tool"]);
+
+    assert!(!out.status.success(), "{}", said(&out));
+    assert!(
+        said(&out).contains("only its mode changed"),
+        "{}",
+        said(&out)
+    );
+    let mode = fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o111, 0o111, "the file must still be executable");
+}
+
+#[test]
 fn a_commit_git_refuses_is_reported_as_a_failure_and_the_record_is_kept() {
     let sb = Sandbox::new();
     let hook = sb.repo().join("hooks/pre-commit");

@@ -1845,6 +1845,11 @@ fn discard_verdict(status: &str, kind: &drift_triage::DriftKind) -> DiscardVerdi
         drift_triage::DriftKind::Unknown => DiscardVerdict::Refuse(
             "could not prove its content is in git history, so it counts as new".into(),
         ),
+        drift_triage::DriftKind::ModeOnly => DiscardVerdict::Refuse(
+            "only its mode changed (its content is as committed), and a discard would undo that; \
+             commit the mode (`nit add`), or change it back by hand"
+                .into(),
+        ),
     }
 }
 

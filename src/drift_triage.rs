@@ -77,6 +77,11 @@ pub enum DriftKind {
     /// The content matches nothing in this path's history — genuinely new,
     /// uncommitted work. Never discard without a human deciding.
     Unique,
+    /// The content is the path's version in HEAD, so what git reports as
+    /// modified is the file's mode (a script made executable, say). Restoring
+    /// it to HEAD would undo that, so this is never discarded: the mode change
+    /// is an edit like any other, to be committed or put back by hand.
+    ModeOnly,
     /// A tracked file deleted from the worktree. Deliberate deletions and
     /// accidents look identical here, so this is always reported, never acted
     /// on.
@@ -101,6 +106,9 @@ impl DriftKind {
                 format!("stale — matches this file as of {} ({})", commit, date)
             }
             DriftKind::Unique => "NEW CONTENT — never committed".to_string(),
+            DriftKind::ModeOnly => {
+                "mode changed — content is as committed, the file's mode is not".to_string()
+            }
             DriftKind::Deleted => "deleted locally".to_string(),
             DriftKind::Unknown => "undetermined — treat as new".to_string(),
         }
@@ -142,6 +150,11 @@ pub fn parse_porcelain_entry(line: &str) -> Option<(String, String)> {
 /// Returns the FIRST match walking back from HEAD, which is also the most
 /// recent — that is the commit whose content the worktree is sitting on, and
 /// therefore the honest answer to "how far behind is this file".
+///
+/// The first entry is the path's version in HEAD. A match there means the file
+/// is not behind at all: git reports it modified for its mode alone, and
+/// "stale, discard loses nothing" would be false (the discard undoes the mode
+/// change). Met 2026-12-01: a script made executable after its commit.
 pub fn match_blob_in_history(
     worktree_blob: &str,
     history: &[(String, String, String)],
@@ -149,8 +162,11 @@ pub fn match_blob_in_history(
     if worktree_blob.is_empty() {
         return DriftKind::Unknown;
     }
-    for (commit, date, blob) in history {
+    for (i, (commit, date, blob)) in history.iter().enumerate() {
         if blob == worktree_blob {
+            if i == 0 {
+                return DriftKind::ModeOnly;
+            }
             return DriftKind::Stale {
                 commit: commit.clone(),
                 date: date.clone(),
@@ -532,6 +548,20 @@ mod tests {
             }
         );
         assert!(kind.is_safe_to_discard());
+    }
+
+    #[test]
+    fn content_equal_to_the_newest_commit_is_a_mode_change_and_never_discardable() {
+        // The first entry is the path's version in HEAD. A file git reports as
+        // modified whose bytes equal it was only chmod-ed; restoring it to HEAD
+        // would undo that (a script would stop being executable).
+        let history = vec![
+            ("aaaa1111".into(), "2026-07-29".into(), "blobNEW".into()),
+            ("bbbb2222".into(), "2026-06-27".into(), "blobOLD".into()),
+        ];
+        let kind = match_blob_in_history("blobNEW", &history);
+        assert_eq!(kind, DriftKind::ModeOnly);
+        assert!(!kind.is_safe_to_discard());
     }
 
     #[test]

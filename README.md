@@ -91,7 +91,7 @@ nit enforces this structurally:
 | `nit commit --amend [-m "..."]` | Fold this session's staged paths into the last commit, or reword it (refused once pushed) |
 | `nit commit -m "..." -- <paths>` | Commit only these of this session's staged paths; the rest stay staged |
 | `nit session-index` | Print this session's staging index, for `GIT_INDEX_FILE` with git commands nit does not wrap |
-| `nit discard <file>` | Restore a file to HEAD only when nothing is lost (its bytes are in an earlier commit, or it was deleted) |
+| `nit discard <file>` | Restore a file to HEAD only when nothing is lost (its bytes are in an earlier commit, or it was deleted). A file whose mode alone changed (a script made executable) is refused: the discard would undo the mode |
 | `nit drift-triage` | Write the drift queue: each edited tracked file, whether it is already in git, and which agent sessions touched it |
 | `nit update` | Pull + render + deploy + triggers (fleet sync); first commits any edited file on `fleet.toml`'s `[sync] always_commit` list |
 | `nit update --safe` | Same, but skip service-restarting triggers |
