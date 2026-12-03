@@ -65,3 +65,5 @@ log committed by its writer with a union merge. Rulings: design doc § 10.4.
   `scripts/stage-nit-prebuilt.sh` in dotfiles) as an interim. The end state is the GitHub Actions
   release path `design.md` already intends: `release.yml` cross-builds aarch64, x86_64 and arm64-darwin,
   and a `.nit-version` bump points at a downloadable artifact.
+
+- [ ] **`nit add --with <text>` on a changed line stages the new line but not the removal of the old one** (found 3 December 2026 in the dotfiles judge session): renaming two tuple labels in `~/.claude/hooks/jev_eval/judge_live_moments.py` and staging with `--with "<new label>"` committed both the old and the new lines, so the list held each case twice until the file was committed whole. A replaced line should stage as its pair: the `-` it replaces with the `+` the text names.
