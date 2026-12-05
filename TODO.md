@@ -41,6 +41,17 @@ Wanted: `nit commit -- <dir>` takes the session's staged entries under that dire
   `nit update` as drift, and `nit status` shows it as staged like any other. Wanted: `nit status` and
   the abort message name the staged paths that are in no live session's record, since those wait for nobody.
 
+- [ ] **`nit add --with "<text>"` stages only the added lines that hold the text, and no removed line.** A
+  session that names one phrase of a paragraph it wrote commits that one line; the rest of the paragraph
+  stays uncommitted with nothing said (found 5 December 2026 in a Fyr session: three dotfiles notes had only
+  their first line committed for two days). And an edit that replaces a line commits the new line while the
+  old one stays in the committed copy. To build: `--with` takes the whole hunk a matching line stands in,
+  removed lines included, or says how many lines of that hunk it left behind. **State it left:**
+  `.claude/skills/zoom-out/SKILL.md` is committed with two old lines beside their replacements (the lines
+  starting *live (\*"+3 more* and *Yours to decide: each with*); the copy on disk is right, and the rest of
+  that file's uncommitted hunk holds another session's lines (the buckets *Built, not running* and
+  *Running, not yet seen working*).
+
 ## Drift steward
 
 What is built: `pull_gate` (the nightly pulls around edits it does not touch), `drift_queue`
