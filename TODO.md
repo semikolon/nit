@@ -17,10 +17,10 @@ Wanted: `nit commit -- <dir>` takes the session's staged entries under that dire
 
 ## Staging and commit
 
-- [ ] **Darwin and Shannon take nit `1b8ce4f` (`nit add --mine`, the fix for the re-add refusal, and a file
-  whose mode alone changed no longer called `stale`).** The Mac runs it, signed. Darwin takes it at its nightly
+- [ ] **Darwin and Shannon take nit `bd24a2d` (`nit add --mine` and its 2026-12-05 fix: a staged file must parse;
+  the fix for the re-add refusal; a file whose mode alone changed no longer called `stale`).** The Mac runs it, signed. Darwin takes it at its nightly
   sync: check with `ssh darwin nit --version`. Shannon is not on the network; its copy is staged on Darwin
-  (`~/.local/share/nit/prebuilt/nit-1b8ce4f…-aarch64-unknown-linux-gnu`), so its `rebuild-nit` trigger fetches it
+  (`~/.local/share/nit/prebuilt/nit-bd24a2d…-aarch64-unknown-linux-gnu`, staged by Darwin's own nightly rebuild), so its `rebuild-nit` trigger fetches it
   once Shannon reaches Darwin: check with `ssh shannon nit --version`. On the machine where the pin is
   committed, the commit alone does not rebuild nit (a commit of plain files runs no triggers): run
   `nit run rebuild-nit` there.
@@ -28,15 +28,6 @@ Wanted: `nit commit -- <dir>` takes the session's staged entries under that dire
   it, or an edit script anchored on it; design doc § Staging only this session's lines, *Where the rule is
   wrong*). Wanted: a rule that tells a command that writes a line from one that only names it. Until then the
   cost is that line committed early.
-- [ ] **`nit add --mine` can leave out this session's own lines and stage a file that does not parse** (seen
-  2026-12-05 in a brf-auto session, `~/.claude/hooks/turn_judge.py`). Every change in the file was that session's,
-  made by Python scripts run through Bash, yet `--mine` staged 25 lines and left 5 out: two blank lines, a line
-  `"trigger."`, a closing `)`, and a comment line a later `sed` rewrote. The staged copy had an unclosed tuple, so
-  the commit would have shipped a `turn_judge.py` that Python cannot import (the TTS daemon loads it). Likely
-  cause: lines are attributed by finding their text in the session's tool calls, and short or generic lines
-  (`)`, blank) or lines changed by `sed` are not found. Wanted: when every change in a file is unattributed or
-  this session's, stage it whole; and for files with a known parser (.py, .json, .toml, .yaml) refuse to stage a
-  version that does not parse, naming the lines left out.
 - [ ] **A refusal should now always name a real edit.** `nit commit` refuses a path another commit
   changed only when the file was edited after staging, or the staged version is missing lines that
   commit added (design doc § Staging again). A refusal on a path whose staged version equals the file
