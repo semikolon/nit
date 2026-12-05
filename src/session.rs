@@ -252,7 +252,43 @@ impl Session {
             Some((_, sha)) => blob_text(strategy, sha)?,
             None => String::new(),
         };
-        let d = crate::mine::derive(&head_text, &work, &crate::mine::Judge::Evidence(evidence));
+        let judge = crate::mine::Judge::Evidence(evidence);
+        let mut d = crate::mine::derive(&head_text, &work, &judge);
+        // A staged version the file's own parser rejects, while the work tree's
+        // passes, means a line of the session's own was left (2026-12-05: a
+        // Python block staged without its closing parenthesis). Lines standing
+        // between the session's own are taken first; if the result still does
+        // not parse, nothing is staged.
+        if d.left > 0
+            && crate::mine::parses(rel, &d.text) == Some(false)
+            && crate::mine::parses(rel, &work) == Some(true)
+        {
+            let filled = crate::mine::derive_with(&head_text, &work, &judge, true);
+            if crate::mine::parses(rel, &filled.text) == Some(true) {
+                eprintln!(
+                    "nit: {rel} did not parse with only the lines this session's transcript names; \
+                     {} line(s) standing between them were taken as well",
+                    filled.taken - d.taken
+                );
+                d = filled;
+            } else {
+                let left = crate::mine::left_lines(&head_text, &work, &d.text);
+                return Err(format!(
+                    "{rel} would not parse as staged: the transcript names {} of its changed lines and \
+                     leaves {} (first: {}). If they are this session's: `nit add --mine --with <text> {rel}`; \
+                     if every change in the file is: `nit add {rel}`",
+                    d.taken,
+                    d.left,
+                    left.iter().map(|l| format!("`{l}`")).collect::<Vec<_>>().join(", ")
+                )
+                .into());
+            }
+        }
+        if d.taken == 0 && d.left == 0 {
+            return Err(
+                format!("{rel} does not differ from HEAD: there is nothing to stage").into(),
+            );
+        }
         if d.taken == 0 {
             return Err(format!(
                 "none of the {} changed line(s) in {rel} are this session's, as far as its \

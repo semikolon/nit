@@ -122,8 +122,10 @@ text they hold. Code: `src/mine.rs`, `Session::stage_mine` and `restage_selectio
 **How the lines are told apart.** By the session's own tool calls in its Claude Code transcript
 (`~/.claude/sessions/<pid>.json` names the session, the transcript is under `~/.claude/projects`): an editing
 tool call gives exact added and removed lines, and names the whole line when it replaced part of one; a shell command that names the file counts for a line when it
-holds the line, four fifths of its four-word runs, or the new part of a reworked line. Short lines (`}`, a blank
-line) go with their neighbours. Measured before building, against real commits of 2026-11-30: of 205 lines other
+holds the line, four fifths of its four-word runs, or the new part of a reworked line, read both with string
+literals joined (a long line built from pieces) and as written (a line that is itself one literal); a line with the
+replacement text of one of its `s/old/new/` substitutions (sed, perl) counts when the line with the old text does.
+Short lines (`}`, a blank line) go with their neighbours. Measured before building, against real commits of 2026-11-30: of 205 lines other
 sessions added to `dotfiles/TODO.md`, this session's transcript claimed none; of its own it missed only short
 lines and one reworked line, both of which have a rule since.
 
@@ -155,8 +157,14 @@ the session's index, never the work tree, so no error loses a line.
   once wrote with a shell command. Cost: that line is committed in this session's commit, earlier than its writer
   meant, which is what `nit add <file>` does to every such line.
 - *It leaves this session's line* when the text was produced by code and stands in no tool call (a generated
-  line, a regex replacement, a script written to a file and then run), or was written by a tool nit does not
-  read. Cost: the line stays uncommitted; the count of lines left says so, and `--with <text>` takes it.
+  line, a replacement by regex or by a variable, a script written to a file and then run), or was written by a
+  tool nit does not read. Cost: the line stays uncommitted; the count of lines left says so, and `--with <text>`
+  takes it. In a file that line can break: on 2026-12-05 a Python block was staged without its closing `)`, five
+  lines left (a literal the join had unquoted, the short lines after it, a comment a `sed` reworded). So a file
+  nit can parse (Python and shell by extension or `#!` line, JSON, TOML) is checked: when the staged version does
+  not parse and the work tree's does, the lines standing between this session's own in one stretch are taken as
+  well; if it still does not parse, nothing is staged and nit names the lines left. A prose file has no such
+  check, because there a line between two of this session's may be another session's item.
 - A removal is never staged without its replacement: where a change puts lines in and none is this session's,
   a line it takes out is staged only on a record of the removal itself (an editing call, `--with`). Without
   this rule the removal of a line was staged while its reworded version was left, which commits the line's

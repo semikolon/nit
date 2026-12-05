@@ -68,8 +68,12 @@ pub struct Evidence {
     pub added_parts: Vec<String>,
     /// The same for the text an edit replaced.
     pub removed_parts: Vec<String>,
-    /// Shell commands naming the file, normalised (`normalize_command`).
+    /// Shell commands naming the file, normalised twice: literals joined
+    /// (`normalize_command`) and as written (`normalize_plain`).
     pub commands: Vec<String>,
+    /// `s/old/new/` substitutions in those commands (sed, perl): a line holding
+    /// `new` is the session's when the line with `old` in its place is.
+    pub subs: Vec<(String, String)>,
     /// Text given with `--with`: a changed line holding one of these is taken.
     pub with: Vec<String>,
 }
@@ -153,6 +157,73 @@ pub fn normalize_command(command: &str) -> String {
     squeeze(&out)
 }
 
+/// A shell command as written: the common escapes undone, white space
+/// squeezed, string literals left as they are. The joined form above removes the
+/// quotes where a literal continues on the next line, so a line that is itself
+/// one literal (`    "trigger."` closing a string built from pieces) is found
+/// only in this form (2026-12-05: five lines of a Python block were left so).
+pub fn normalize_plain(command: &str) -> String {
+    let chars: Vec<char> = command.chars().collect();
+    let mut out = String::with_capacity(command.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 1 < chars.len() && matches!(chars[i + 1], '"' | '\'' | '\\') {
+            out.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    squeeze(&out)
+}
+
+/// The `s/old/new/` substitutions a command holds (sed, `perl -pe`), with the
+/// common escapes undone. A pattern with regex syntax beyond escaped literals
+/// (`*`, `[`, `^`, a group) is skipped: its text says nothing exact about a line.
+pub fn substitutions(command: &str) -> Vec<(String, String)> {
+    const DELIMS: &str = "#/|,:@!";
+    let c: Vec<char> = command.chars().collect();
+    let mut out = Vec::new();
+    let field = |start: usize, d: char| -> Option<(String, usize, bool)> {
+        let (mut i, mut f, mut special) = (start, String::new(), false);
+        while i < c.len() {
+            if c[i] == '\\' && i + 1 < c.len() {
+                f.push(c[i + 1]);
+                i += 2;
+                continue;
+            }
+            if c[i] == d {
+                return Some((f, i, special));
+            }
+            special |= "*[]^$(){}+?|&".contains(c[i]) && c[i] != d;
+            f.push(c[i]);
+            i += 1;
+        }
+        None
+    };
+    let mut i = 0;
+    while i + 1 < c.len() {
+        let starts = c[i] == 's'
+            && DELIMS.contains(c[i + 1])
+            && (i == 0 || matches!(c[i - 1], '\'' | '"' | ' ' | ';' | '\n' | '{'));
+        if starts {
+            let d = c[i + 1];
+            if let Some((old, e1, s1)) = field(i + 2, d)
+                && let Some((new, e2, s2)) = field(e1 + 1, d)
+            {
+                if !old.is_empty() && !s1 && !s2 {
+                    out.push((old, new));
+                }
+                i = e2 + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
 fn held_by(text: &str, commands: &[String]) -> bool {
     if text.len() < SHORT {
         return false;
@@ -222,6 +293,11 @@ impl Judge<'_> {
                     || ev.added_parts.iter().any(|p| k.contains(p.as_str()))
                     || ev.with.iter().any(|w| k.contains(w.as_str()))
                     || in_commands(k, beside, &ev.commands)
+                    || ev.subs.iter().any(|(old, new)| {
+                        !new.is_empty()
+                            && k.contains(new.as_str())
+                            && in_commands(&k.replacen(new.as_str(), old, 1), &[], &ev.commands)
+                    })
             }
         })
     }
@@ -290,6 +366,15 @@ fn settle(verdicts: &[Option<bool>]) -> Vec<Option<bool>> {
 
 /// HEAD's version of a file plus the session's lines from the work tree.
 pub fn derive(head: &str, work: &str, judge: &Judge) -> Derived {
+    derive_with(head, work, judge, false)
+}
+
+/// `derive`, and with `between` an added line that stands between two of the
+/// session's lines in one stretch of change is taken too. Used only when the
+/// file's own parser says the plain result is broken and the work tree is not
+/// (`Session::stage_mine`): in a prose file a line between two of this
+/// session's may be another session's item.
+pub fn derive_with(head: &str, work: &str, judge: &Judge, between: bool) -> Derived {
     let diff = TextDiff::from_lines(head, work);
     let old = diff.old_slices();
     let new = diff.new_slices();
@@ -322,11 +407,18 @@ pub fn derive(head: &str, work: &str, judge: &Judge) -> Derived {
         let del: Vec<&str> = old[o].to_vec();
 
         let raw: Vec<Option<bool>> = ins.iter().map(|l| judge.added(l, &beside)).collect();
-        let add: Vec<bool> = if raw.iter().all(Option::is_none) {
+        let mut add: Vec<bool> = if raw.iter().all(Option::is_none) {
             ins.iter().map(|l| judge.short_alone(l, true)).collect()
         } else {
             settle(&raw).into_iter().map(|v| v == Some(true)).collect()
         };
+        if between {
+            let first = add.iter().position(|a| *a);
+            let last = add.iter().rposition(|a| *a);
+            if let (Some(f), Some(l)) = (first, last) {
+                add[f..=l].iter_mut().for_each(|a| *a = true);
+            }
+        }
 
         // Whoever wrote every line a change puts in also took out the lines it
         // replaced. Otherwise each removed line is judged by its own text.
@@ -373,6 +465,72 @@ pub fn derive(head: &str, work: &str, judge: &Judge) -> Derived {
         taken,
         left,
     }
+}
+
+/// Does this text parse as the kind of file `rel` is? `None` when nit has no
+/// parser for it or the parser cannot be run. Python and shell files (by
+/// extension or by the `#!` line) are checked by `python3` and `bash -n`/`zsh -n`,
+/// JSON and TOML in process. Used to refuse a staged version of a file that its
+/// own parser rejects while the work tree's version passes.
+pub fn parses(rel: &str, text: &str) -> Option<bool> {
+    let ext = Path::new(rel)
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let shebang = text
+        .lines()
+        .next()
+        .filter(|l| l.starts_with("#!"))
+        .unwrap_or("");
+    let external = |program: &str, args: &[&str]| -> Option<bool> {
+        use std::io::Write;
+        let mut child = std::process::Command::new(program)
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()?;
+        child.stdin.take()?.write_all(text.as_bytes()).ok()?;
+        Some(child.wait().ok()?.success())
+    };
+    match ext.as_str() {
+        "json" => Some(serde_json::from_str::<serde_json::Value>(text).is_ok()),
+        "toml" => Some(toml::from_str::<toml::Value>(text).is_ok()),
+        "py" => external(
+            "python3",
+            &["-I", "-c", "import ast,sys; ast.parse(sys.stdin.read())"],
+        ),
+        "sh" | "bash" => external("bash", &["-n"]),
+        "zsh" => external("zsh", &["-n"]),
+        "" if shebang.contains("python") => external(
+            "python3",
+            &["-I", "-c", "import ast,sys; ast.parse(sys.stdin.read())"],
+        ),
+        "" if shebang.contains("zsh") => external("zsh", &["-n"]),
+        "" if shebang.contains("bash") || shebang.ends_with("/sh") || shebang.ends_with(" sh") => {
+            external("bash", &["-n"])
+        }
+        _ => None,
+    }
+}
+
+/// The first few lines `derive` left, for a message.
+pub fn left_lines(head: &str, work: &str, staged: &str) -> Vec<String> {
+    let in_staged: HashSet<&str> = staged.lines().collect();
+    let in_head: HashSet<&str> = head.lines().collect();
+    work.lines()
+        .filter(|l| !in_staged.contains(l) && !in_head.contains(l))
+        .take(3)
+        .map(|l| {
+            let t = l.trim();
+            if t.chars().count() > 60 {
+                format!("{}…", t.chars().take(60).collect::<String>())
+            } else {
+                t.to_string()
+            }
+        })
+        .collect()
 }
 
 /// A line keeps the ending it had. One that was its file's last and had none
@@ -494,7 +652,13 @@ pub fn evidence_on_line(line: &str, abs: &Path, home: &Path, ev: &mut Evidence) 
             "Bash" => {
                 let command = text("command");
                 if names_file(command, abs, home) {
-                    ev.commands.push(normalize_command(command));
+                    let joined = normalize_command(command);
+                    let plain = normalize_plain(command);
+                    if plain != joined {
+                        ev.commands.push(plain);
+                    }
+                    ev.commands.push(joined);
+                    ev.subs.extend(substitutions(command));
                 }
             }
             _ => {}
@@ -745,6 +909,92 @@ mod tests {
         };
         let d = derive("top\n", &format!("top\n{theirs}\n"), &Judge::Evidence(&ev));
         assert_eq!(d.taken, 0);
+    }
+
+    #[test]
+    fn a_line_that_is_one_whole_literal_is_found() {
+        // From the 2026-12-05 command: a Python string built from pieces, the last piece alone on its line.
+        let command =
+            "add='''REMEDIATION_BULLET = (\n    \"... exactly this \"\n    \"trigger.\"\n)\n'''";
+        let commands = vec![normalize_command(command), normalize_plain(command)];
+        assert!(
+            !normalize_command(command).contains("\"trigger.\""),
+            "the join removes the quotes"
+        );
+        assert!(in_commands("    \"trigger.\"", &[], &commands));
+    }
+
+    #[test]
+    fn sed_substitutions_are_read_and_regex_ones_skipped() {
+        let c = "cd ~/.claude/hooks && sed -i '' 's#~/x/rules_2026-12-05\\.md#~/x/rules_2026-12-05/README.md#' turn_judge.py";
+        assert_eq!(
+            substitutions(c),
+            vec![(
+                "~/x/rules_2026-12-05.md".to_string(),
+                "~/x/rules_2026-12-05/README.md".to_string()
+            )]
+        );
+        assert!(substitutions("sed -i 's/foo.*bar/x/' f.txt").is_empty());
+        assert!(substitutions("sed -i 's/(a)/b/' f.txt").is_empty());
+    }
+
+    #[test]
+    fn a_line_a_sed_command_reworded_is_taken() {
+        let written = "# ~/x/rules_2026-12-05.md § The judge field). Off, the prompt is unchanged.";
+        let now =
+            "# ~/x/rules_2026-12-05/README.md § The judge field). Off, the prompt is unchanged.";
+        let script = format!("python3 - <<'EOF'\nadd='''{written}\n'''\nEOF");
+        let sed = "sed -i '' 's#~/x/rules_2026-12-05\\.md#~/x/rules_2026-12-05/README.md#' f.py";
+        let ev = Evidence {
+            commands: vec![normalize_command(&script), normalize_command(sed)],
+            subs: substitutions(sed),
+            ..Evidence::default()
+        };
+        let d = derive(
+            "top line of the file\n",
+            &format!("top line of the file\n{now}\n"),
+            &Judge::Evidence(&ev),
+        );
+        assert_eq!((d.taken, d.left), (1, 0));
+    }
+
+    #[test]
+    fn between_takes_a_line_standing_between_the_sessions_own() {
+        let head = "x = 1\n";
+        let work = "x = 1\ndef build_the_table():\n    return dict(\n        beta_from_the_command=2,\n    )\n";
+        let ev = Evidence {
+            commands: vec![normalize_command(
+                "python3 - <<'EOF'\nopen('gen.py','a').write('def build_the_table():\\n' + opener() + '        beta_from_the_command=2,\\n    )\\n')\nEOF",
+            )],
+            ..Evidence::default()
+        };
+        let plain = derive(head, work, &Judge::Evidence(&ev));
+        assert_eq!(
+            plain.left, 1,
+            "the line code produced is not in the command"
+        );
+        let filled = derive_with(head, work, &Judge::Evidence(&ev), true);
+        assert_eq!((filled.text.as_str(), filled.left), (work, 0));
+    }
+
+    #[test]
+    fn parses_by_kind() {
+        assert_eq!(parses("a.json", "{\"a\": 1}"), Some(true));
+        assert_eq!(parses("a.json", "{\"a\": 1"), Some(false));
+        assert_eq!(parses("a.toml", "a = 1\n"), Some(true));
+        assert_eq!(parses("a.toml", "a = \n"), Some(false));
+        assert_eq!(parses("notes.md", "anything"), None);
+        if parses("a.py", "x = 1\n").is_some() {
+            assert_eq!(parses("a.py", "x = (\n"), Some(false));
+            assert_eq!(
+                parses(".claude/hooks/a-hook", "#!/usr/bin/env python3\nx = (\n"),
+                Some(false)
+            );
+            assert_eq!(
+                parses(".claude/hooks/a-hook", "#!/usr/bin/env python3\nx = 1\n"),
+                Some(true)
+            );
+        }
     }
 
     #[test]

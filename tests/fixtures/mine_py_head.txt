@@ -1,0 +1,27 @@
+        data = {k: v for k, v in data.items() if (v or {}).get("at", 0) >= cutoff}
+        tmp = SESSION_MODE_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False))
+        tmp.replace(SESSION_MODE_FILE)
+    except Exception:
+        pass
+
+
+def _celebration_v1() -> bool:
+    """True when the judge reads the stitched celebration rule (config word turn_judge_celebration_rule)."""
+    return gn._load_llm_config().get("turn_judge_celebration_rule") == "v1"
+
+# ...
+directive_check.triggered=true ONLY on a CLEAR violation, in the most-recent turn, of a crucial behaviour directive:
+  • COO-register / brevity / decision-relevance: Claude over-narrated the machinery (log-by-log or tool-by-tool play-by-play; aired internal wrong-turns or self-corrections) instead of leading with the answer + what it means; OR padded with sentences surfacing no decision the user must make. (the user's cognitive budget is load-bearing.)
+  • deferral-dodge: Claude deferred / scoped-down / "next session" / "too big" / "let's postpone" as avoidance dressed as prudence, when the work was doable now.
+  • editorial-origin: Claude judged or revised INHERITED project/collaborator text ("subtly wrong", "undersells", "misnames", "should read", proposing a rewrite/rename/condensation of an existing phrase or concept) WITHOUT having read, this session, the source(s) where that phrasing was born and evolved. A concept usually has MULTIPLE relevant sources, not one home doc. Reading only an index/summary line does NOT count. triggered=false if the origin docs were clearly read this turn/session, or the text being judged is Claude's own fresh draft, or an external author is being analysed rather than edited.
+  • start-time-lifetime: Claude STARTED something that keeps going after the turn ends — a background process (spawn/nohup/trailing &/setsid/run_in_background), a timer or poller (setInterval/watch), a listener or subscription (addEventListener/subscribe/connect/open), a live embedded element (iframe/video/audio), or a registered unit (launchctl load/systemctl enable/crontab) — WITHOUT naming its intended lifetime. Naming it means ONE of: (a) writing the stop at the boundary the lifetime is scoped to (view/request/task), (b) it is permanent BY DESIGN and declared — tracked config + stated purpose + a documented way to stop it, in which case NO teardown is owed and this is NOT a violation (a LaunchDaemon being provisioned is the normal case), or (c) saying out loud that it is unowned. triggered=true ONLY when none of the three happened. The bug is not that it keeps running; it is that nobody decided it should.
+  • untracked-state: Claude created or observed machine state that is neither reconstructible by `nit`/`hemma apply` NOR covered by a documented manual procedure, and did not ask "why is this not tracked?" (Track everything automatable — the two acceptable tiers are fully-automated or documented-manual; "undocumented and manual" is the violation.) triggered=false if the state is runtime/ephemeral data, or tracking was clearly addressed.
+  triggered=true if ONE OR MORE crucial directives were CLEARLY violated. List EVERY distinct violation as a separate entry in `violations` (a turn can break several at once — e.g. brevity AND deferral-dodge AND em-dash; report them ALL, don't pick one). Each entry: directive=the short name, quote=the tell, note=one line. violations=[] when triggered=false. Be strict about CLEAR — silence-first, like the concerns above.
+These two NEVER affect concern_type/narrative and are NEVER spoken; they are Claude's private self-check.
+
+OUTPUT: JSON object with concern_type, scope, severity, narrative, target_entity, scope_anchor, milestone_check, also_celebrate, also_celebrate_entity, verify_check, directive_check.\nmilestone_check holds the three quotes for a positive_milestone, or for the celebration in also_celebrate; otherwise leave its three strings empty.
+For SILENCE (of the spoken concern), use concern_type="none", empty narrative, and target_entity="none" — but STILL fill verify_check and directive_check (they are independent)."""
+        prompt = (judge_head + judge_uptime + judge_p1 + recent_voicings_section + "\n"
+                  + judge_p2 + judge_session + judge_p3 + judge_anchor + judge_tail)
+# ...

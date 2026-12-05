@@ -1388,3 +1388,120 @@ fn adding_the_file_whole_after_mine_takes_everything() {
     assert!(commit.status.success(), "{}", said(&commit));
     assert_eq!(sb.show(&format!("HEAD:{TODO}")), on_disk);
 }
+
+// ---------------------------------------------------------------------------
+// `nit add --mine` on a file a session edited only through Python scripts run in
+// Bash (2026-12-05). The texts and the three transcript rows are real: a brf-auto
+// session added a block to ~/.claude/hooks/turn_judge.py and later reworded one
+// of its lines with sed; `--mine` took 25 of the 30 changed lines and left a
+// closing `)`, a line `"trigger."`, two blank lines and the reworded comment, so
+// the staged copy did not parse. The files are cut to the changed stretches with
+// six lines around each; the home path and a name were replaced, and the third
+// command is cut to its sed part (the rest edited another file).
+// ---------------------------------------------------------------------------
+
+const PY: &str = ".claude/hooks/turn_judge.py";
+
+fn fixture(name: &str) -> String {
+    fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name),
+    )
+    .unwrap()
+}
+
+fn transcript_from(sb: &Sandbox, name: &str) -> PathBuf {
+    let path = sb.home.join("transcript.jsonl");
+    fs::write(
+        &path,
+        fixture(name).replace("{HOME}", &sb.home.to_string_lossy()),
+    )
+    .unwrap();
+    path
+}
+
+#[test]
+fn add_mine_takes_every_line_a_python_script_wrote() {
+    let sb = Sandbox::new();
+    sb.base_commit(&[(PY, &fixture("mine_py_head.txt"))]);
+    let work = fixture("mine_py_work.txt");
+    sb.write(PY, &work);
+    let t = transcript_from(&sb, "mine_py_transcript.jsonl");
+
+    let add = nit_with_transcript(&sb, "A", &t, &["add", "--mine", PY]);
+
+    assert!(add.status.success(), "{}", said(&add));
+    assert!(
+        said(&add).contains("every change in it is this session's"),
+        "{}",
+        said(&add)
+    );
+    let commit = nit_with_transcript(&sb, "A", &t, &["commit", "-m", "the block"]);
+    assert!(commit.status.success(), "{}", said(&commit));
+    assert_eq!(sb.show(&format!("HEAD:{PY}")), work);
+}
+
+/// One Bash call in the shape Claude Code records, writing `body` into ~/proj/gen.py.
+fn script_transcript(sb: &Sandbox, body: &str) -> PathBuf {
+    let command = format!("cd ~/proj && python3 - <<'EOF'\nopen('gen.py','w').write({body})\nEOF");
+    let row = serde_json::json!({"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": command}}]}});
+    let path = sb.home.join("transcript.jsonl");
+    fs::write(&path, format!("{row}\n")).unwrap();
+    path
+}
+
+#[test]
+fn add_mine_takes_a_line_between_its_own_when_the_file_would_not_parse() {
+    let sb = Sandbox::new();
+    let rel = "proj/gen.py";
+    sb.base_commit(&[(rel, "x = 1\n")]);
+    // `    return dict(` was produced by code (`opener()`), so no tool call holds it.
+    let work = "x = 1\ndef build_the_table():\n    return dict(\n        beta_from_the_command=2,\n    )\n";
+    sb.write(rel, work);
+    let t = script_transcript(
+        &sb,
+        "'x = 1\\ndef build_the_table():\\n' + opener() + '        beta_from_the_command=2,\\n    )\\n'",
+    );
+
+    let add = nit_with_transcript(&sb, "A", &t, &["add", "--mine", rel]);
+
+    assert!(add.status.success(), "{}", said(&add));
+    assert!(
+        said(&add).contains("standing between them were taken"),
+        "{}",
+        said(&add)
+    );
+    let commit = nit_with_transcript(&sb, "A", &t, &["commit", "-m", "gen"]);
+    assert!(commit.status.success(), "{}", said(&commit));
+    assert_eq!(sb.show(&format!("HEAD:{rel}")), work);
+}
+
+#[test]
+fn add_mine_refuses_a_staged_version_that_would_not_parse() {
+    let sb = Sandbox::new();
+    let rel = "proj/gen.py";
+    sb.base_commit(&[(rel, "x = 1\n")]);
+    // The closing line was produced by code and stands after every line the transcript holds.
+    let work = "x = 1\nTHE_TABLE_THIS_SESSION_BUILT = {\n    \"alpha_from_the_command\": 1,\n    \"beta_written_by_code_alone\": 2}\n";
+    sb.write(rel, work);
+    let t = script_transcript(
+        &sb,
+        "'x = 1\\nTHE_TABLE_THIS_SESSION_BUILT = {\\n    \"alpha_from_the_command\": 1,\\n' + rest()",
+    );
+
+    let add = nit_with_transcript(&sb, "A", &t, &["add", "--mine", rel]);
+
+    assert!(!add.status.success(), "{}", said(&add));
+    assert!(
+        said(&add).contains("would not parse as staged"),
+        "{}",
+        said(&add)
+    );
+    assert!(
+        said(&add).contains("beta_written_by_code_alone"),
+        "{}",
+        said(&add)
+    );
+}
