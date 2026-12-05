@@ -28,6 +28,15 @@ Wanted: `nit commit -- <dir>` takes the session's staged entries under that dire
   it, or an edit script anchored on it; design doc § Staging only this session's lines, *Where the rule is
   wrong*). Wanted: a rule that tells a command that writes a line from one that only names it. Until then the
   cost is that line committed early.
+- [ ] **`nit add --mine` can leave out this session's own lines and stage a file that does not parse** (seen
+  2026-12-05 in a brf-auto session, `~/.claude/hooks/turn_judge.py`). Every change in the file was that session's,
+  made by Python scripts run through Bash, yet `--mine` staged 25 lines and left 5 out: two blank lines, a line
+  `"trigger."`, a closing `)`, and a comment line a later `sed` rewrote. The staged copy had an unclosed tuple, so
+  the commit would have shipped a `turn_judge.py` that Python cannot import (the TTS daemon loads it). Likely
+  cause: lines are attributed by finding their text in the session's tool calls, and short or generic lines
+  (`)`, blank) or lines changed by `sed` are not found. Wanted: when every change in a file is unattributed or
+  this session's, stage it whole; and for files with a known parser (.py, .json, .toml, .yaml) refuse to stage a
+  version that does not parse, naming the lines left out.
 - [ ] **A refusal should now always name a real edit.** `nit commit` refuses a path another commit
   changed only when the file was edited after staging, or the staged version is missing lines that
   commit added (design doc § Staging again). A refusal on a path whose staged version equals the file
