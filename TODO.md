@@ -17,13 +17,9 @@ Wanted: `nit commit -- <dir>` takes the session's staged entries under that dire
 
 ## Staging and commit
 
-- [ ] **Darwin and Shannon take nit `bd24a2d` (`nit add --mine` and its 2026-12-05 fix: a staged file must parse;
-  the fix for the re-add refusal; a file whose mode alone changed no longer called `stale`).** The Mac runs it, signed. Darwin takes it at its nightly
-  sync: check with `ssh darwin nit --version`. Shannon is not on the network; its copy is staged on Darwin
-  (`~/.local/share/nit/prebuilt/nit-bd24a2d…-aarch64-unknown-linux-gnu`, staged by Darwin's own nightly rebuild), so its `rebuild-nit` trigger fetches it
-  once Shannon reaches Darwin: check with `ssh shannon nit --version`. On the machine where the pin is
-  committed, the commit alone does not rebuild nit (a commit of plain files runs no triggers): run
-  `nit run rebuild-nit` there.
+- [ ] **Shannon takes nit `bd24a2d`** (the Mac and Darwin run it, checked 2026-12-06). Shannon is not on the network;
+  its copy is staged on Darwin by Darwin's nightly rebuild (`~/.local/share/nit/prebuilt/nit-bd24a2d…-aarch64-unknown-linux-gnu`),
+  so its `rebuild-nit` trigger fetches it once Shannon reaches Darwin: check with `ssh shannon nit --version`.
 - [ ] **`nit add --mine` takes another session's line that this session's command only quotes** (a search for
   it, or an edit script anchored on it; design doc § Staging only this session's lines, *Where the rule is
   wrong*). Wanted: a rule that tells a command that writes a line from one that only names it. Until then the
