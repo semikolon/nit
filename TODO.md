@@ -18,8 +18,10 @@ Wanted: `nit commit -- <dir>` takes the session's staged entries under that dire
 ## Staging and commit
 
 - [ ] **Shannon takes nit `bd24a2d`** (the Mac and Darwin run it, checked 2026-12-06). Shannon is not on the network;
-  its copy is staged on Darwin by Darwin's nightly rebuild (`~/.local/share/nit/prebuilt/nit-bd24a2d…-aarch64-unknown-linux-gnu`),
-  so its `rebuild-nit` trigger fetches it once Shannon reaches Darwin: check with `ssh shannon nit --version`.
+  its copy is not staged yet: Darwin's nightly rebuild of 6 December installed bd24a2d without the cross-stage
+  (`~/.local/share/nit/prebuilt/` holds up to `1b8ce4f`). Before Shannon is plugged in, run
+  `~/dotfiles/scripts/stage-nit-prebuilt.sh bd24a2d84dbe354c2fc354488c165b6c493a4122` on Darwin (a cross build: Darwin's
+  memory check first); then Shannon's `rebuild-nit` fetches it: check with `ssh shannon nit --version`.
 - [ ] **`nit add --mine` takes another session's line that this session's command only quotes** (a search for
   it, or an edit script anchored on it; design doc § Staging only this session's lines, *Where the rule is
   wrong*). Wanted: a rule that tells a command that writes a line from one that only names it. Until then the
