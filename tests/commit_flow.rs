@@ -1083,6 +1083,11 @@ const SRC: &str = "dotfiles/templates/.config/app/conf.toml.tmpl";
 const TARGET: &str = ".config/app/conf.toml";
 
 impl Sandbox {
+    /// What deploys replaced in the target and kept, oldest first.
+    fn kept(&self) -> String {
+        kept_in(&self.home)
+    }
+
     fn target(&self) -> String {
         fs::read_to_string(self.home.join(TARGET)).unwrap_or_default()
     }
@@ -1092,6 +1097,21 @@ impl Sandbox {
         self.ok_as(session, &["add", stage]);
         self.nit_as(session, &["commit", "-m", msg])
     }
+}
+
+fn kept_in(home: &Path) -> String {
+    let dir = home.join(".local/share/nit/replaced").join(TARGET);
+    let mut files: Vec<PathBuf> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| Some(e.ok()?.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "diff"))
+        .collect();
+    files.sort();
+    files
+        .iter()
+        .map(|f| fs::read_to_string(f).unwrap())
+        .collect()
 }
 
 #[test]
@@ -1133,14 +1153,7 @@ fn a_hand_edited_target_is_shown_once_then_the_template_wins() {
     let second = sb.nit_as("A", &["commit", "-m", "second"]);
     assert!(second.status.success(), "{}", said(&second));
     assert!(sb.target().contains("a = 2") && !sb.target().contains("b = 9"));
-    let diff = fs::read_to_string(
-        sb.home
-            .join(".local/share/nit/drift/.config/app/conf.toml.diff"),
-    );
-    assert!(
-        diff.unwrap_or_default().contains("b = 9"),
-        "the hand edit is kept as a diff"
-    );
+    assert!(sb.kept().contains("b = 9"), "the hand edit is kept");
 }
 
 #[test]
@@ -1213,13 +1226,162 @@ fn a_file_nit_never_wrote_is_shown_before_it_is_replaced() {
             .success()
     );
     assert!(sb.target().contains("a = 1"));
-    let diff = fs::read_to_string(
-        sb.home
-            .join(".local/share/nit/drift/.config/app/conf.toml.diff"),
-    );
+    assert!(sb.kept().contains("mine = 1"), "what it held is kept");
+}
+
+// ---------------------------------------------------------------------------
+// Only a command that prints what a deploy would replace counts as having seen it
+// (2026-12-12). `nit add` of the deployed file and `nit add .` recorded a review without
+// printing anything, and `nit pick` recorded one for a file nit never wrote that it listed
+// as clean, so the next commit replaced that file in one call with nothing shown.
+// ---------------------------------------------------------------------------
+
+/// Commit `a = 1` from the template, then edit the deployed file by hand.
+fn deployed_then_hand_edited(sb: &Sandbox, line: &str) {
+    sb.base_commit(&[("seed.txt", "s\n")]);
     assert!(
-        diff.unwrap_or_default().contains("mine = 1"),
-        "the replaced content is kept as a diff"
+        sb.commit_template_once("A", "a = 1\n", SRC, "first")
+            .status
+            .success()
+    );
+    sb.write(TARGET, &format!("{}{line}", sb.target()));
+}
+
+#[test]
+fn adding_the_deployed_file_does_not_count_as_seeing_a_hand_edit() {
+    let sb = Sandbox::new();
+    deployed_then_hand_edited(&sb, "b = 9\n");
+
+    let first = sb.commit_template_once("A", "a = 2\n", TARGET, "second");
+    assert!(!first.status.success(), "not seen yet: {}", said(&first));
+    assert!(said(&first).contains("b = 9"), "{}", said(&first));
+    assert!(sb.target().contains("b = 9"), "nothing deployed yet");
+
+    assert!(sb.nit_as("A", &["commit", "-m", "second"]).status.success());
+    assert!(sb.target().contains("a = 2"));
+}
+
+#[test]
+fn add_dot_does_not_count_as_seeing_a_hand_edit() {
+    let sb = Sandbox::new();
+    deployed_then_hand_edited(&sb, "b = 9\n");
+    sb.write(SRC, "a = 2\n");
+    let add = sb.ok_as("A", &["add", "."]);
+    assert!(
+        add.contains(TARGET),
+        "the template holding an edit is named: {add}"
+    );
+
+    let first = sb.nit_as("A", &["commit", "-m", "second", "--", SRC]);
+    assert!(!first.status.success(), "not seen yet: {}", said(&first));
+    assert!(said(&first).contains("b = 9"), "{}", said(&first));
+}
+
+#[test]
+fn pick_shows_a_file_nit_never_wrote_and_that_counts_as_seeing_it() {
+    let sb = Sandbox::new();
+    sb.base_commit(&[("seed.txt", "s\n")]);
+    sb.write(TARGET, "mine = 1\n");
+    sb.write(SRC, "a = 1\n");
+    sb.ok_as("A", &["add", SRC]);
+
+    let pick = sb.ok_as("A", &["pick"]);
+    assert!(pick.contains("mine = 1"), "shown, not called clean: {pick}");
+
+    let commit = sb.nit_as("A", &["commit", "-m", "template it"]);
+    assert!(commit.status.success(), "seen in pick: {}", said(&commit));
+    assert!(sb.target().contains("a = 1"));
+}
+
+#[test]
+fn pick_shows_the_edit_on_disk_now_not_only_an_older_one_it_kept() {
+    let sb = Sandbox::new();
+    deployed_then_hand_edited(&sb, "b = 9\n");
+    assert!(
+        !sb.commit_template_once("A", "a = 2\n", SRC, "second")
+            .status
+            .success()
+    );
+    assert!(sb.nit_as("A", &["commit", "-m", "second"]).status.success());
+    sb.write(TARGET, &format!("{}c = 7\n", sb.target()));
+
+    let pick = sb.ok_as("A", &["pick", TARGET]);
+    assert!(pick.contains("c = 7"), "the edit on disk now: {pick}");
+    assert!(
+        pick.contains("b = 9"),
+        "and the older one, still kept: {pick}"
+    );
+}
+
+#[test]
+fn apply_keeps_what_it_replaces_in_a_file_nit_never_wrote() {
+    let sb = Sandbox::new();
+    sb.base_commit(&[("seed.txt", "s\n")]);
+    sb.write(TARGET, "mine = 1\n");
+    sb.write(SRC, "a = 1\n");
+
+    let out = sb.ok_as("A", &["apply", TARGET]);
+    assert!(sb.target().contains("a = 1"), "{out}");
+    assert!(
+        sb.kept().contains("mine = 1"),
+        "what it held is kept: {out}"
+    );
+    assert!(out.contains("nit pick"), "and said: {out}");
+}
+
+#[test]
+fn a_target_that_is_not_text_is_shown_and_kept_byte_for_byte() {
+    // `defaults write` rewrites a plist in Apple's binary form. Read as text it looked
+    // like a missing file, so the template went over it with nothing shown or kept.
+    let sb = Sandbox::new();
+    sb.base_commit(&[("seed.txt", "s\n")]);
+    assert!(
+        sb.commit_template_once("A", "a = 1\n", SRC, "first")
+            .status
+            .success()
+    );
+    let binary: &[u8] = b"bplist00\xd1\x01\x02ZStartInterval\xff\x08";
+    fs::write(sb.home.join(TARGET), binary).unwrap();
+
+    let first = sb.commit_template_once("A", "a = 2\n", SRC, "second");
+    assert!(!first.status.success(), "shown first: {}", said(&first));
+    assert!(said(&first).contains("StartInterval"), "{}", said(&first));
+    assert_eq!(fs::read(sb.home.join(TARGET)).unwrap(), binary, "untouched");
+
+    assert!(sb.nit_as("A", &["commit", "-m", "second"]).status.success());
+    let dir = sb.home.join(".local/share/nit/replaced").join(TARGET);
+    let original = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|x| x == "orig"))
+        .expect("the exact file is kept");
+    assert_eq!(fs::read(original).unwrap(), binary);
+}
+
+#[test]
+fn dismissing_prints_and_removes_every_kept_copy() {
+    let sb = Sandbox::new();
+    sb.base_commit(&[("seed.txt", "s\n")]);
+    for (n, line) in [(1, "b = 1\n"), (2, "b = 2\n")] {
+        sb.commit_template_once("A", &format!("a = {n}\n"), SRC, "template");
+        sb.nit_as("A", &["commit", "-m", "template"]);
+        sb.write(TARGET, &format!("{}{line}", sb.target()));
+        sb.commit_template_once("A", &format!("a = {n}{n}\n"), SRC, "over it");
+        assert!(
+            sb.nit_as("A", &["commit", "-m", "over it"])
+                .status
+                .success()
+        );
+    }
+    assert!(sb.kept().contains("+b = 1") && sb.kept().contains("+b = 2"));
+
+    let out = sb.ok_as("A", &["pick", "--dismiss", TARGET]);
+    assert!(out.contains("b = 1") && out.contains("b = 2"), "{out}");
+    assert_eq!(sb.kept(), "");
+    assert!(
+        !sb.nit_as("A", &["pick", "--dismiss", TARGET])
+            .status
+            .success()
     );
 }
 

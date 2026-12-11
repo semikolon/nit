@@ -4,6 +4,7 @@
 //! selective tera templates (~10 files) + age encryption (4 files)
 //! + hash triggers (19 scripts).
 
+mod at_risk;
 mod bootstrap;
 mod config;
 mod drift_queue;
@@ -20,6 +21,7 @@ mod syncbase;
 mod template;
 mod trigger;
 
+use at_risk::AtRisk;
 use clap::{Parser, Subcommand};
 use config::NitConfig;
 use std::path::{Path, PathBuf};
@@ -539,35 +541,6 @@ fn target_rel_path(target: &Path) -> String {
         .to_string()
 }
 
-/// Whether a template target carries a genuine local edit to reconcile.
-///
-/// Drift matters only when the target differs from BOTH the recorded sync-base
-/// AND the freshly-rendered source. If `render == target` the source has caught
-/// up to the local edit (e.g. the edit was incorporated into the template, or a
-/// prior source-wins deploy already wrote it), so writing the render is a no-op
-/// — there is nothing to preserve or clobber. Requiring `target != render` (not
-/// just the historical `base != target`) is what lets a resolved drift self-heal
-/// instead of phantom-reporting forever and skipping the file every nightly run.
-/// Safety: when this returns false, the only target the deploy can change is one
-/// that equals the sync-base (a normal update, never a local edit), or one that
-/// already equals the render (a no-op) — the never-clobber guarantee is intact.
-fn is_real_drift(base: Option<&str>, target: Option<&str>, render: &str) -> bool {
-    matches!((base, target), (Some(b), Some(t)) if b != t && t != render)
-}
-
-/// Whether deploying `render` over the target could lose something nobody committed:
-/// an edit made since nit last wrote the file (real drift), or the content of a file
-/// nit never wrote, about to be replaced. Only then does a commit ask the session to
-/// look first (2026-10-18). A target equal to what nit last wrote, or already equal to
-/// the render, holds nothing to lose.
-fn target_at_risk(base: Option<&str>, target: Option<&str>, render: &str) -> bool {
-    match (base, target) {
-        (_, None) => false,
-        (Some(_), Some(_)) => is_real_drift(base, target, render),
-        (None, Some(t)) => t != render,
-    }
-}
-
 /// Prepend a warning comment to rendered content before writing to target.
 /// Returns the content unchanged if no comment is appropriate (e.g., JSON).
 fn prepend_warning(rendered: &str, target: &Path) -> String {
@@ -576,6 +549,34 @@ fn prepend_warning(rendered: &str, target: &Path) -> String {
     } else {
         rendered.to_string()
     }
+}
+
+/// What deploying this template now would lose, if anything (`at_risk`).
+fn at_risk_now(
+    mapping: &template::TemplateMapping,
+    config: &NitConfig,
+) -> Result<Option<AtRisk>, Box<dyn std::error::Error>> {
+    let rel = target_rel_path(&mapping.target);
+    let render = prepend_warning(
+        &template::render_template(mapping, config)?,
+        &mapping.target,
+    );
+    Ok(deploy_risk(mapping, &rel, &render)
+        .map_err(|e| format!("cannot read {}: {}", mapping.target.display(), e))?)
+}
+
+/// What writing `render` over a template's target would lose, if anything.
+fn deploy_risk(
+    mapping: &template::TemplateMapping,
+    rel: &str,
+    render: &str,
+) -> std::io::Result<Option<AtRisk>> {
+    Ok(AtRisk::find(
+        rel,
+        syncbase::read_sync_base(rel),
+        at_risk::read_target(&mapping.target)?,
+        render.to_string(),
+    ))
 }
 
 /// Deploy a single rendered template to its target.
@@ -649,11 +650,12 @@ fn cmd_add(paths: &[String], config: &NitConfig) -> Result<(), Box<dyn std::erro
             // Stage all modified tracked files via git
             let added = stage(&["add", path_str]);
 
-            // Scan all templates for drift awareness + write acks
-            if added.is_ok() && !mappings.is_empty() {
-                eprintln!("nit: scanning {} templates for drift...", mappings.len());
+            // Name the templates whose deployed file holds something a deploy would
+            // replace. Naming is not showing: only the commit (or `nit pick`) prints
+            // it, so only they count as a look.
+            if added.is_ok() {
                 for mapping in &mappings {
-                    report_template_drift(mapping, config);
+                    name_what_is_at_risk(mapping, config);
                 }
             }
             return added;
@@ -705,16 +707,8 @@ fn cmd_add(paths: &[String], config: &NitConfig) -> Result<(), Box<dyn std::erro
         }
         named.push(source_str);
 
-        // Write ack for this template target
-        if target.exists() {
-            // Find the mapping for this target
-            if let Some(mapping) = mappings.iter().find(|m| m.target == *target) {
-                write_ack_for_mapping(mapping, config);
-            }
-            eprintln!(
-                "nit: drift check for {} (full review with `nit pick`)",
-                target.display()
-            );
+        if let Some(mapping) = mappings.iter().find(|m| m.target == *target) {
+            name_what_is_at_risk(mapping, config);
         }
     }
 
@@ -804,31 +798,21 @@ fn cmd_add_mine(
     }
 }
 
-/// Report template drift for a mapping and write ack
-fn report_template_drift(mapping: &template::TemplateMapping, config: &NitConfig) {
-    if mapping.target.exists() {
-        write_ack_for_mapping(mapping, config);
+/// Say, while staging, that the deployed file holds something the template would
+/// replace. Prints no diff and records no look: the commit shows it.
+fn name_what_is_at_risk(mapping: &template::TemplateMapping, config: &NitConfig) {
+    if let Ok(Some(risk)) = at_risk_now(mapping, config) {
+        let what = if risk.never_written() {
+            "nit never wrote it"
+        } else {
+            "it was edited since nit last wrote it"
+        };
         eprintln!(
-            "  {} → {}",
-            mapping.rel_source.display(),
-            mapping.target.display()
+            "nit: \u{26a0} {} holds content the template would replace ({}); `nit commit` shows it first",
+            target_rel_path(&mapping.target),
+            what
         );
     }
-}
-
-/// Write an ack entry for a template mapping (current target hash + rendered hash)
-fn write_ack_for_mapping(mapping: &template::TemplateMapping, config: &NitConfig) {
-    let rel = target_rel_path(&mapping.target);
-    let target_content = std::fs::read_to_string(&mapping.target).unwrap_or_default();
-    let target_hash = syncbase::hash_content(&target_content);
-    let rendered_hash = match template::render_template(mapping, config) {
-        Ok(rendered) => {
-            let with_comment = prepend_warning(&rendered, &mapping.target);
-            syncbase::hash_content(&with_comment)
-        }
-        Err(_) => syncbase::hash_content(""),
-    };
-    syncbase::write_ack(&rel, &target_hash, &rendered_hash);
 }
 
 // ---------------------------------------------------------------------------
@@ -894,47 +878,44 @@ fn cmd_apply(
         // 6. Prepend warning comment
         let rendered_with_comment = prepend_warning(&rendered, &mapping.target);
 
-        // 2. Read sync-base
-        let base_content = syncbase::read_sync_base(&rel);
-        // 3. Read target
-        let target_content = std::fs::read_to_string(&mapping.target).ok();
+        // 2. What would this replace that nobody committed? Keep it first; if it
+        //    cannot be read or kept, the file stays as it is.
+        let risk =
+            match deploy_risk(mapping, &rel, &rendered_with_comment).and_then(|risk| match &risk {
+                Some(r) => r.keep().map(|()| risk),
+                None => Ok(None),
+            }) {
+                Ok(risk) => risk,
+                Err(e) => {
+                    eprintln!("nit: ERROR {}: {} — left as it was", rel, e);
+                    error_count += 1;
+                    continue;
+                }
+            };
 
-        let has_drift = is_real_drift(
-            base_content.as_deref(),
-            target_content.as_deref(),
-            &rendered_with_comment,
-        );
-
-        if has_drift {
-            // 5. base != target: save drift, deploy source-wins, update sync-base, SKIP triggers
-            let drift_diff = syncbase::detect_drift(&rel, target_content.as_deref().unwrap_or(""));
-            if let Some(diff) = &drift_diff {
-                syncbase::save_drift(&rel, diff);
+        // 3. Deploy source-wins, update sync-base. The template is now in place, so
+        //    any note that a deploy left this file alone is out of date.
+        write_target(&mapping.target, &rendered_with_comment)?;
+        syncbase::write_sync_base(&rel, &rendered_with_comment);
+        syncbase::clear_drift(&rel);
+        match risk {
+            // Asked for by name, so its trigger runs; what it held is kept.
+            Some(r) if r.never_written() => eprintln!(
+                "nit: \u{26a0} {} held a file nit never wrote; replaced, what it held is kept (`nit pick {}`)",
+                rel, rel
+            ),
+            // Triggers skip a file whose edit was overwritten.
+            Some(_) => {
+                drifted_rels.push(rel.clone());
+                eprintln!(
+                    "nit: \u{26a0} Drift overwritten in {} — kept, review with `nit pick {}`",
+                    rel, rel
+                );
             }
-            write_target(&mapping.target, &rendered_with_comment)?;
-            syncbase::write_sync_base(&rel, &rendered_with_comment);
-            drifted_rels.push(rel.clone());
-            eprintln!(
-                "nit: \u{26a0} Drift overwritten in {} — review with nit pick",
-                rel
-            );
-        } else {
-            // 4. No drift (or no base): deploy rendered, update sync-base
-            write_target(&mapping.target, &rendered_with_comment)?;
-            syncbase::write_sync_base(&rel, &rendered_with_comment);
-            // No real drift here by definition (target == sync-base). Any
-            // saved .diff for this rel is therefore stale — e.g. a drift
-            // earlier resolved by editing the template source. Clear it so
-            // it can't deadlock `nit status` / phantom-report forever.
-            syncbase::clear_drift(&rel);
+            None => {}
         }
 
         deployed_count += 1;
-
-        // 9. Write ack for this template
-        let target_hash = syncbase::hash_content(&rendered_with_comment);
-        let rendered_hash = syncbase::hash_content(&rendered_with_comment);
-        syncbase::write_ack(&rel, &target_hash, &rendered_hash);
     }
 
     // 7. Decrypt secrets (with drift-check unless --force-drift)
@@ -1046,17 +1027,20 @@ fn cmd_pick(
     if dismiss {
         let file_arg = file.ok_or("nit pick --dismiss requires a file argument")?;
         let rel = resolve_pick_target(file_arg, &mappings);
-        let diff = syncbase::dismiss_drift(&rel)?;
+        let copies = syncbase::replaced_copies(&rel);
+        if copies.is_empty() {
+            return Err(format!(
+                "nothing kept for '{rel}' (a file that still differs from its template is not a kept copy: `nit commit` or `nit apply` replaces it)"
+            )
+            .into());
+        }
         println!("Dismissed drift for {}:", rel);
         println!();
-        for line in diff.lines() {
-            println!("    {}", line);
+        for copy in &copies {
+            print_kept_copy(&rel, copy);
         }
-        // Write ack
-        if let Some(mapping) = mappings.iter().find(|m| target_rel_path(&m.target) == rel) {
-            write_ack_for_mapping(mapping, config);
-        }
-        println!();
+        syncbase::dismiss_replaced(&rel)?;
+        syncbase::clear_drift(&rel);
         println!("Drift removed.");
         return Ok(());
     }
@@ -1071,8 +1055,10 @@ fn cmd_pick(
             .iter()
             .find(|m| target_rel_path(&m.target) == rel)
             .ok_or_else(|| format!("no template found for target '{}'", rel))?;
-        let diff = syncbase::read_drift(&rel)
-            .or_else(|| detect_live_drift(mapping, config))
+        // What the file holds now, else the newest copy of what a deploy replaced.
+        let diff = at_risk_now(mapping, config)?
+            .map(|r| r.diff())
+            .or_else(|| syncbase::replaced_copies(&rel).pop().map(|c| c.diff))
             .ok_or_else(|| format!("no drift detected for {}", rel))?;
         // Print raw diff to stdout — no decoration, suitable for piping
         print!("{}", diff);
@@ -1085,8 +1071,8 @@ fn cmd_pick(
     // --edit mode: print drift to stderr (visible in terminal scrollback),
     // then spawn $EDITOR on the template SOURCE. User incorporates the
     // desired drift into the right branch/conditional by hand. After the
-    // editor exits, the user runs `nit commit` to deploy. Writes ack since
-    // the user is actively reviewing.
+    // editor exits, the user runs `nit commit` to deploy. Records a look only
+    // when what it printed is what the file holds now.
     if edit {
         let file_arg = file.ok_or("nit pick --edit requires a file argument")?;
         let rel = resolve_pick_target(file_arg, &mappings);
@@ -1094,8 +1080,11 @@ fn cmd_pick(
             .iter()
             .find(|m| target_rel_path(&m.target) == rel)
             .ok_or_else(|| format!("no template found for target '{}'", rel))?;
-        let drift = syncbase::read_drift(&rel)
-            .or_else(|| detect_live_drift(mapping, config))
+        let risk = at_risk_now(mapping, config)?;
+        let drift = risk
+            .as_ref()
+            .map(AtRisk::diff)
+            .or_else(|| syncbase::replaced_copies(&rel).pop().map(|c| c.diff))
             .ok_or_else(|| format!("no drift detected for {}", rel))?;
 
         // Show drift on stderr (so it scrolls past as the editor opens)
@@ -1121,8 +1110,9 @@ fn cmd_pick(
             return Err(format!("editor '{}' exited with status {}", editor, status).into());
         }
 
-        // Write ack — user actively reviewed
-        write_ack_for_mapping(mapping, config);
+        if let Some(risk) = &risk {
+            risk.record_seen();
+        }
         eprintln!("  Edit complete. Run `nit commit` to deploy.");
         return Ok(());
     }
@@ -1140,30 +1130,38 @@ fn cmd_pick(
 
     let total = mappings_to_review.len();
 
-    // Collect drifted templates
-    let mut drifted: Vec<(&template::TemplateMapping, String)> = Vec::new();
+    // What each deployed file holds now that a deploy would replace, and what an
+    // earlier deploy replaced and kept.
+    let mut drifted: Vec<(String, Option<AtRisk>, Vec<syncbase::Replaced>)> = Vec::new();
+    let mut unread: Vec<String> = Vec::new();
     let mut clean_count: usize = 0;
 
     for mapping in &mappings_to_review {
         let rel = target_rel_path(&mapping.target);
-        // Check for saved drift OR live drift
-        if let Some(diff) = syncbase::read_drift(&rel) {
-            drifted.push((mapping, diff));
-        } else if let Some(diff) = detect_live_drift(mapping, config) {
-            drifted.push((mapping, diff));
-        } else {
+        let risk = match at_risk_now(mapping, config) {
+            Ok(risk) => risk,
+            Err(e) => {
+                unread.push(format!("{rel}: {e}"));
+                continue;
+            }
+        };
+        let kept = syncbase::replaced_copies(&rel);
+        if risk.is_none() && kept.is_empty() {
             clean_count += 1;
+        } else {
+            drifted.push((rel, risk, kept));
         }
-        // Write ack for every reviewed template
-        write_ack_for_mapping(mapping, config);
     }
 
     // Output per spec
-    if drifted.is_empty() {
+    for line in &unread {
+        println!("  \u{26a0} Could not check {line}");
+    }
+    if drifted.is_empty() && unread.is_empty() {
         // Happy path
         println!();
         println!("All {} templates clean. No drift.", total);
-    } else {
+    } else if !drifted.is_empty() {
         // Warnings FIRST
         println!();
         println!("  \u{26a0} Drift is NEVER auto-merged. Source always wins on deploy.");
@@ -1187,13 +1185,19 @@ fn cmd_pick(
         println!("Drift in {} of {} templates:", drifted.len(), total);
         println!();
 
-        for (mapping, diff) in &drifted {
-            let rel = target_rel_path(&mapping.target);
-            println!("  {} — target has content not in template source:", rel);
-            for line in diff.lines() {
-                println!("    {}", line);
+        for (rel, risk, kept) in &drifted {
+            if let Some(risk) = risk {
+                println!("  {}", risk.headline());
+                for line in risk.diff().lines() {
+                    println!("    {}", line);
+                }
+                println!();
+                // Printed just above, so the next commit of it need not stop.
+                risk.record_seen();
             }
-            println!();
+            for copy in kept {
+                print_kept_copy(rel, copy);
+            }
         }
 
         if clean_count > 0 {
@@ -1208,9 +1212,28 @@ fn cmd_pick(
         print!(" — ready to commit");
     }
     println!(".");
-    println!("Pick token written \u{2713}");
 
     Ok(())
+}
+
+/// One copy of what a deploy replaced, with when and how to let go of it.
+fn print_kept_copy(rel: &str, copy: &syncbase::Replaced) {
+    println!(
+        "  {} — what a deploy on {} replaced, kept {} days (`nit pick --dismiss {}` removes it):",
+        rel,
+        copy.when
+            .with_timezone(&chrono::Local)
+            .format("%-d %b %Y %H:%M"),
+        syncbase::KEEP_REPLACED_DAYS,
+        rel
+    );
+    for line in copy.diff.lines() {
+        println!("    {}", line);
+    }
+    if let Some(bytes) = &copy.original {
+        println!("    the exact file: {}", bytes.display());
+    }
+    println!();
 }
 
 /// Resolve a pick file argument to a target_rel path
@@ -1231,13 +1254,6 @@ fn resolve_pick_target(file_arg: &str, mappings: &[template::TemplateMapping]) -
     }
     // Fall back to the argument as-is
     file_arg.to_string()
-}
-
-/// Detect live drift (sync-base vs current target) for a mapping
-fn detect_live_drift(mapping: &template::TemplateMapping, _config: &NitConfig) -> Option<String> {
-    let rel = target_rel_path(&mapping.target);
-    let target_content = std::fs::read_to_string(&mapping.target).ok()?;
-    syncbase::detect_drift(&rel, &target_content)
 }
 
 // ---------------------------------------------------------------------------
@@ -1601,52 +1617,17 @@ fn cmd_commit(
 
     for mapping in &scoped_templates {
         let rel = target_rel_path(&mapping.target);
-        let rendered = template::render_template(mapping, config)?;
-        let rendered_with_comment = prepend_warning(&rendered, &mapping.target);
-        let target_content = std::fs::read_to_string(&mapping.target).ok();
-        let base_content = syncbase::read_sync_base(&rel);
-
-        if !target_at_risk(
-            base_content.as_deref(),
-            target_content.as_deref(),
-            &rendered_with_comment,
-        ) {
+        let Some(risk) = at_risk_now(mapping, config)? else {
             continue;
-        }
-        let target_text = target_content.unwrap_or_default();
-        let current_target_hash = syncbase::hash_content(&target_text);
-        if my_acks
-            .get(&rel)
-            .is_some_and(|ack| ack.target_hash == current_target_hash)
-        {
+        };
+        if risk.seen_by(&my_acks) {
             continue; // this session has seen exactly this version
         }
-
-        match base_content.as_deref() {
-            Some(base) => {
-                eprintln!(
-                    "nit: {} was edited since nit last wrote it; the template would replace these edits:",
-                    rel
-                );
-                for line in syncbase::diff_text(base, &target_text).lines() {
-                    eprintln!("    {}", line);
-                }
-            }
-            None => {
-                eprintln!(
-                    "nit: {} exists and nit never wrote it; the template would replace it (+ lines are in the file now):",
-                    rel
-                );
-                for line in syncbase::diff_text(&rendered_with_comment, &target_text).lines() {
-                    eprintln!("    {}", line);
-                }
-            }
+        eprintln!("nit: {}", risk.headline());
+        for line in risk.diff().lines() {
+            eprintln!("    {}", line);
         }
-        syncbase::write_ack(
-            &rel,
-            &current_target_hash,
-            &syncbase::hash_content(&rendered_with_comment),
-        );
+        risk.record_seen();
         blocked = true;
         block_reasons.push(format!(
             "{}: shown above — re-run nit commit to deploy the template over it (what it replaces is kept as a diff for `nit pick`)",
@@ -1725,48 +1706,35 @@ fn cmd_commit(
 
         let rendered_with_comment = prepend_warning(&rendered, &mapping.target);
 
-        // Check for drift (source wins)
-        let base_content = syncbase::read_sync_base(&rel);
-        let target_content = std::fs::read_to_string(&mapping.target).ok();
-
-        let has_drift = is_real_drift(
-            base_content.as_deref(),
-            target_content.as_deref(),
-            &rendered_with_comment,
-        );
-
-        if has_drift {
-            let drift_diff = syncbase::detect_drift(&rel, target_content.as_deref().unwrap_or(""));
-            if let Some(diff) = &drift_diff {
-                syncbase::save_drift(&rel, diff);
+        // The gate above showed it first; the deploy keeps what it replaces, and
+        // leaves the file as it is when it cannot.
+        match deploy_risk(mapping, &rel, &rendered_with_comment).and_then(|risk| match &risk {
+            Some(r) => r.keep().map(|()| risk),
+            None => Ok(None),
+        }) {
+            Ok(Some(risk)) if risk.never_written() => eprintln!(
+                "nit: {} held content nit never wrote — kept (`nit pick {}`)",
+                rel, rel
+            ),
+            Ok(Some(_)) => {
+                drifted_rels.push(rel.clone());
+                eprintln!("nit: \u{26a0} Drift saved for {} — source wins", rel);
             }
-            drifted_rels.push(rel.clone());
-            eprintln!("nit: \u{26a0} Drift saved for {} — source wins", rel);
-        } else if let (None, Some(t)) = (base_content.as_deref(), target_content.as_deref()) {
-            if t != rendered_with_comment {
-                // A file nit never wrote, replaced now (the gate showed it first):
-                // keep what it held, the way a hand edit is kept.
-                syncbase::save_drift(&rel, &syncbase::diff_text("", t));
+            Ok(None) => {}
+            Err(e) => {
                 eprintln!(
-                    "nit: {} held content nit never wrote — kept as a diff (`nit pick`)",
-                    rel
+                    "nit: ERROR {}: {} — committed, but left as it was on disk",
+                    rel, e
                 );
-            } else {
-                syncbase::clear_drift(&rel);
+                continue;
             }
-        } else {
-            // No real drift: clear any stale .diff so a resolved drift (e.g.
-            // incorporated into the template source) can't phantom-report forever.
-            syncbase::clear_drift(&rel);
         }
+        // The template goes in place, so a note that a deploy left this file alone is
+        // out of date (it would otherwise phantom-report forever).
+        syncbase::clear_drift(&rel);
 
         write_target(&mapping.target, &rendered_with_comment)?;
         syncbase::write_sync_base(&rel, &rendered_with_comment);
-    }
-
-    // Decrypt secrets (drift-check enforced — commit path has no force escape)
-    if let Err(e) = encrypt::deploy_secrets(config, false) {
-        eprintln!("nit: warning: secret deployment failed: {}", e);
     }
 
     // Decrypt secrets (drift-check enforced — commit path has no force escape)
@@ -2211,24 +2179,32 @@ fn cmd_update(safe: bool, config: &NitConfig) -> Result<(), Box<dyn std::error::
 
         let rendered_with_comment = prepend_warning(&rendered, &mapping.target);
 
-        let base_content = syncbase::read_sync_base(&rel);
-        let target_content = std::fs::read_to_string(&mapping.target).ok();
-
-        let has_drift = is_real_drift(
-            base_content.as_deref(),
-            target_content.as_deref(),
-            &rendered_with_comment,
-        );
-
-        if has_drift {
-            // nit update special behavior: SKIP drifted files (preserve local fixes)
-            let drift_diff = syncbase::detect_drift(&rel, target_content.as_deref().unwrap_or(""));
-            if let Some(diff) = &drift_diff {
-                syncbase::save_drift(&rel, diff);
+        let risk = match deploy_risk(mapping, &rel, &rendered_with_comment) {
+            Ok(risk) => risk,
+            Err(e) => {
+                let msg = format!("{rel}: {e}, left as it was");
+                eprintln!("nit: ERROR {msg}");
+                status.errors.push(msg);
+                drifted_rels.push(rel.clone());
+                skipped_count += 1;
+                continue;
             }
+        };
+
+        if let Some(risk) = risk {
+            // nit update special behavior: it runs unattended, so nobody sees what it
+            // would replace. The file stays, and `nit status` says it was skipped.
+            risk.note_skipped();
             drifted_rels.push(rel.clone());
             skipped_count += 1;
-            eprintln!("nit: \u{26a0} Skipped {} — target has local drift", rel);
+            if risk.never_written() {
+                eprintln!(
+                    "nit: \u{26a0} Skipped {} — a file nit never wrote is there. `nit pick {}` shows it; `nit apply {}` puts the template in its place and keeps a copy",
+                    rel, rel, rel
+                );
+            } else {
+                eprintln!("nit: \u{26a0} Skipped {} — target has local drift", rel);
+            }
         } else {
             // No drift: deploy rendered, update sync-base
             write_target(&mapping.target, &rendered_with_comment)?;
@@ -2349,6 +2325,16 @@ fn cmd_update(safe: bool, config: &NitConfig) -> Result<(), Box<dyn std::error::
         );
         eprintln!("nit: \u{26a0} {}", msg);
         status.errors.push(msg);
+    }
+
+    let pruned = syncbase::prune_replaced();
+    if pruned > 0 {
+        eprintln!(
+            "nit: removed {} kept cop{} older than {} days",
+            pruned,
+            if pruned == 1 { "y" } else { "ies" },
+            syncbase::KEEP_REPLACED_DAYS
+        );
     }
 
     // 5. Write final sync status (no git commit — we're pulling others' changes).
@@ -2995,38 +2981,6 @@ mod tests {
         let keep = tempfile::TempDir::new().unwrap();
         let g = PulledAroundGuard::take_in(keep.path(), home.path(), &["gone.md".into()]);
         assert!(g.verify_in(home.path()).is_empty());
-    }
-
-    // ─── is_real_drift: self-healing drift detection ──────────────────
-    #[test]
-    fn test_is_real_drift_no_base_is_not_drift() {
-        // never deployed (no sync-base) → fresh deploy, not drift
-        assert!(!is_real_drift(None, Some("x"), "x"));
-    }
-
-    #[test]
-    fn test_is_real_drift_base_equals_target_is_not_drift() {
-        // target matches last deploy → normal update of new render, not drift
-        assert!(!is_real_drift(Some("x"), Some("x"), "new-render"));
-    }
-
-    #[test]
-    fn test_is_real_drift_render_caught_up_to_target_is_not_drift() {
-        // sync-base stale, BUT render now equals the (locally-edited) target →
-        // source caught up; writing render is a no-op → self-heal, not drift.
-        // This is the phantom-drift case (mannaminne-ingest plist, 2026-06-29).
-        assert!(!is_real_drift(Some("old-render"), Some("new"), "new"));
-    }
-
-    #[test]
-    fn test_is_real_drift_genuine_local_edit_is_drift() {
-        // target differs from BOTH base and render → real local edit to preserve
-        assert!(is_real_drift(Some("old"), Some("local-edit"), "new-render"));
-    }
-
-    #[test]
-    fn test_is_real_drift_missing_target_is_not_drift() {
-        assert!(!is_real_drift(Some("x"), None, "x"));
     }
 
     // ─── add_recipient_to_toml ────────────────────────────────────────

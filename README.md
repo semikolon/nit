@@ -65,7 +65,7 @@ The core safety principle: **no template should be deployed without the person o
 
 nit enforces this structurally:
 
-- **Drift shown at every touchpoint**: `nit add`, `nit apply`, `nit pick`, `nit commit` — all four show any difference between template source and target on disk. You can't interact with templates without seeing the current state.
+- **Nothing is replaced unseen or unkept**: every command that writes a template over a file first checks whether that file holds something nobody committed: an edit made since nit last wrote it, or a file nit never wrote. `nit commit` shows it and stops; the unattended `nit update` leaves the file alone; `nit apply` and `nit bootstrap`, which you run on purpose, replace it. What a deploy replaces is kept for 90 days, the exact bytes too when the file is not text (`nit pick` shows it).
 - **Ack-gated commits**: when a template commit would replace edits made to the deployed file (or a file nit never wrote), `nit commit` shows them and refuses until you have seen them. An untouched template commits at once. No flag to bypass this — the tool enforces review, not your discipline.
 - **Per-session isolation**: each terminal session tracks its own review state. No lock file, no contention between concurrent sessions. Scales to any number of agents.
 - **A private staging area per session**: each session stages into its own git index (git's `GIT_INDEX_FILE`), not the shared one. `nit add`, `nit rm`, `nit mv`, path-form `nit reset` and `nit restore` write there, and `nit diff --cached` shows it. `nit commit` builds the commit from HEAD as it is now plus exactly what this session staged, so two agents working in parallel can never bundle each other's work, a commit another session made in between is kept, and what was staged is what gets committed even if the file changed since. If another commit changed a path after this session staged it, the commit goes through when what is staged is the file as it is on disk now (every session edits the one work tree, so that file already holds what the other commit was made from). It is refused, naming the path and the commit, when the file was edited after it was staged, or when git's three-way comparison shows the staged version is missing lines the other commit added. Staging the path again (`nit add`, or `nit reset` to drop it) puts it on top of HEAD as it is now, so the next commit takes it. For staging nit does not wrap, `GIT_INDEX_FILE=$(nit session-index) git apply --cached fix.patch`. Design: `docs/session_private_index_design_2026-10-18.md`.
@@ -86,7 +86,7 @@ nit enforces this structurally:
 | `nit add --mine <file>` | Stage only the lines this session wrote in a file other sessions also edit; `--with <text>` names lines by hand |
 | `nit apply [file]` | Render + deploy templates locally (no commit) |
 | `nit pick [file]` | Review template drift ("nitpick" your configs) |
-| `nit pick --dismiss <file>` | Dismiss saved drift (shows diff before removing) |
+| `nit pick --dismiss <file>` | Remove the kept copies of what deploys replaced in a file (prints them first) |
 | `nit commit -m "..."` | Commit what this session staged: ack check + git commit, then render + deploy + triggers |
 | `nit commit --amend [-m "..."]` | Fold this session's staged paths into the last commit, or reword it (refused once pushed) |
 | `nit commit -m "..." -- <paths>` | Commit only these of this session's staged paths; the rest stay staged |
@@ -171,11 +171,11 @@ Drift is when someone edits a rendered target directly instead of editing the te
 
 ### Why source always wins
 
-When nit deploys, the template source always wins — the rendered output overwrites whatever is on disk. But the overwritten content is never lost. nit saves it as "drift" that you can review later.
+When nit deploys, the template source always wins — the rendered output overwrites whatever is on disk. But the overwritten content is never lost. nit keeps a copy that you can review later. (The unattended `nit update` does not deploy over such a file at all.)
 
 Why not auto-merge the target edits back into the source? Because drift is roughly 50/50 junk vs valuable in practice, and the failure modes are asymmetric:
 
-- **Wrongly discarding drift** → recoverable. Drift is saved to `~/.local/share/nit/drift/`, recoverable via `nit pick` at any time.
+- **Wrongly discarding drift** → recoverable. A copy of what was replaced is kept in `~/.local/share/nit/replaced/`, shown by `nit pick` for 90 days. Each replacement keeps its own copy.
 - **Wrongly merging junk** → contamination. Silent, hard to detect, and triggers may fire with bad config.
 
 The safer default is the one with the recoverable failure mode.
@@ -204,20 +204,21 @@ $ nit pick
     → Edit template source: incorporate changes you want, then nit commit
     → nit pick --dismiss:  acknowledge as junk, remove from drift permanently
 
-  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-  Drift in 1 of 10 templates:
+Drift in 1 of 10 templates:
 
-    .zshenv — target has content not in template source:
-      + export EMERGENCY_FIX=1
+  .zshenv was edited since nit last wrote it; the template would replace these edits:
+     export PATH="/Users/you/.local/bin:$PATH"
+    +export EMERGENCY_FIX=1
 
-  9 templates clean.
+9 templates clean.
 ```
 
 Three paths forward:
 1. **Incorporate it**: edit `templates/.zshenv.tmpl` to add the fix, then `nit commit`.
-2. **Dismiss it**: `nit pick --dismiss .zshenv` — shows the diff being dropped, removes from drift.
-3. **Do nothing**: source wins on next deploy. Drift stays saved. Safe default.
+2. **Let it go**: `nit commit` (or `nit apply .zshenv`) puts the template in its place and keeps a copy; `nit pick --dismiss .zshenv` shows the kept copies and removes them.
+3. **Do nothing**: the file stays as it is, and `nit update` keeps skipping it. Safe default.
 
 ### Smart `nit add`
 
@@ -226,12 +227,12 @@ What if you (or an AI agent) accidentally run `nit add ~/.zshenv` — the render
 ```bash
 nit add ~/.zshenv
 # nit: ~/.zshenv is a template target → staging source templates/.zshenv.tmpl
-# nit: drift check for ~/.zshenv (full review with `nit pick`)
+# nit: ⚠ .zshenv holds content the template would replace (it was edited since nit last wrote it); `nit commit` shows it first
 
 # Bulk staging works too:
 nit add .
 # Stages all modified tracked files via git
-# Additionally scans all templates for drift
+# Additionally names the templates whose deployed file holds an edit
 ```
 
 You don't need to remember which files are templates and which are plain. nit routes everything to the right place.
@@ -256,7 +257,7 @@ The ack system ensures **a commit never overwrites changes to a deployed file th
 When you `nit commit` a template, nit compares the deployed file with what nit last wrote there:
 
 - **Unchanged**, or already equal to the new render: nothing can be lost, so the commit deploys at once.
-- **Edited since nit wrote it**, or **a file nit never wrote**: nit shows what the template would replace, records that this session has seen it (an *ack*), and refuses. Run `nit commit` again to deploy; what it replaces is saved as a diff for `nit pick`.
+- **Edited since nit wrote it**, or **a file nit never wrote**: nit shows what the template would replace, records that this session has seen it (an *ack*), and refuses. Run `nit commit` again to deploy; a copy of what it replaces is kept for `nit pick`. A file that is not text (a plist `defaults write` turned binary) counts the same way, and its exact bytes are kept.
 
 An ack covers exactly the version that was shown: edit the deployed file again and it is shown again. Your own edits to the template source are never a reason to stop.
 
@@ -284,9 +285,9 @@ The session that commits must have seen the change itself. A new process that ha
 
 **Plain-file-only commits skip all of this.**
 
-### Every touchpoint writes acks
+### Only what was shown counts as seen
 
-`nit add` (on a template target), `nit apply`, `nit pick` and `nit commit` show drift and write acks. There is no separate "review" step to forget. This is by design: gates that require discipline fail; gates that resolve themselves protect.
+Two commands write acks, and only for a file whose content they have just printed: `nit commit`, when it stops, and `nit pick`, which is the command for looking. `nit add` names a file that holds an edit but prints nothing, so it writes none: sessions run `nit add` and `nit commit` in one line, and a look recorded at the first would let the second deploy before anyone read it.
 
 ## Managing Multiple Machines
 
@@ -326,7 +327,7 @@ nit update         # git pull + render + decrypt + triggers
 nit update --safe  # same, but skip service-restarting triggers (for production)
 ```
 
-Key safety behavior: **drifted template targets are SKIPPED, not overwritten**. If someone SSH'd into a server and hotfixed a config, `nit update` preserves that fix and reports it. The reasoning: clobbering a production hotfix could cause an outage. The drift is saved for later review with `nit pick`.
+Key safety behavior: **drifted template targets are SKIPPED, not overwritten**, and so is **a file nit never wrote** that differs from the template, such as a config the machine already had when someone templated it on another one. If someone SSH'd into a server and hotfixed a config, `nit update` preserves that fix and reports it, and `nit status` counts it until it is settled. The reasoning: clobbering a production hotfix could cause an outage. `nit pick <file>` shows what the file holds; `nit apply <file>` puts the template in its place and keeps a copy.
 
 **Edited plain files are pulled around, never over.** Before pulling, `nit update` fetches and asks git what the pull would change. It stops only when the pull would touch a file you have edited, when something is staged and the pull needs a real merge (git refuses that), or when it cannot tell what is coming. Every other edit stays exactly as it was: nit copies it aside first, checks it afterwards, and reports `edit_touched` if anything changed it anyway. Triggers that watch an edited file wait until the edit is committed. Stopping for every edit would let one unfinished edit keep a machine from syncing for days.
 
@@ -452,7 +453,7 @@ strategy = "bare"  # "bare" (default) or "home"
 ## Design Principles
 
 - **No auto-merge, ever.** "Clean merge" ≠ "correct merge." Source is the single source of truth for templates. Drift is saved, never incorporated automatically.
-- **Every touchpoint shows drift.** You cannot interact with templates without being shown current drift and having your review recorded.
+- **Only a printed diff counts as a look.** A deploy over an edit needs a session that was shown that edit; naming the file is not showing it.
 - **No interactive prompts.** No TTY input, ever. All output to stderr. Agents read errors, use their editor, re-run. Humans and AI agents use the same interface.
 - **Gates that resolve themselves.** Blocking gates get bypassed under pressure, and a gate that stops for nothing trains people to re-run without reading. nit's commit gate stops only when a deploy could lose something, shows it and writes an ack, then proceeds on the second run. No discipline required for safety.
 - **Proportional friction.** Plain files: zero nit-specific overhead. Templates without drift: auto-proceed. Templates with drift: one extra run. The friction matches the risk.

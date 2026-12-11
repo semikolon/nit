@@ -4,6 +4,7 @@
 
 use crate::config::{FleetConfig, GitStrategy, expand_tilde};
 use crate::git;
+use crate::syncbase;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -72,8 +73,10 @@ pub fn run_bootstrap(url: &str) -> Result<(), Box<dyn std::error::Error>> {
         )?;
     }
 
-    // Step 2: Checkout files to $HOME (work tree)
+    // Step 2: Checkout files to $HOME (work tree). `--force` writes over files that
+    // are there already (a new machine's own ~/.zshrc), so keep those first.
     eprintln!("nit: checking out files to {}...", home.display());
+    keep_files_in_the_way(&git_dir, &home)?;
     git::exec_git_with(&GitStrategy::Bare, &["checkout", "--force"])?;
 
     // Step 2a: Set master to track origin/master with merge (not rebase) semantics.
@@ -179,11 +182,33 @@ strategy = "bare"
                         rendered.clone()
                     };
 
+                // A machine being set up often has some of these files already: keep
+                // what it holds, or leave it when that fails.
+                let kept = crate::at_risk::read_target(&mapping.target).and_then(|target| {
+                    let risk = crate::at_risk::AtRisk::find(
+                        rel,
+                        syncbase::read_sync_base(rel),
+                        target,
+                        with_comment.clone(),
+                    );
+                    risk.map_or(Ok(false), |r| r.keep().map(|()| true))
+                });
+                match kept {
+                    Ok(true) => eprintln!(
+                        "  \u{26a0} {} was there already: what it held is kept (`nit pick`)",
+                        rel
+                    ),
+                    Ok(false) => {}
+                    Err(e) => {
+                        eprintln!("  \u{2717} {}: {} — left as it was", rel, e);
+                        continue;
+                    }
+                }
                 if let Some(parent) = mapping.target.parent() {
                     let _ = fs::create_dir_all(parent);
                 }
                 fs::write(&mapping.target, &with_comment)?;
-                crate::syncbase::write_sync_base(rel, &with_comment);
+                syncbase::write_sync_base(rel, &with_comment);
                 eprintln!("  ✓ {}", rel);
             }
             Err(e) => {
@@ -276,6 +301,62 @@ strategy = "bare"
 }
 
 /// Prompt the user to select a machine name from fleet.toml
+/// Keep every file the checkout would replace with other content: its exact bytes, in
+/// the folder `nit pick` reads (`syncbase::keep_replaced`). A copy that cannot be made
+/// stops the bootstrap before anything is written.
+fn keep_files_in_the_way(git_dir: &Path, home: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    // An index of its own, so a machine that already has one keeps its staging.
+    let index = git_dir.join("nit-bootstrap.index");
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .arg("--git-dir")
+            .arg(git_dir)
+            .arg("--work-tree")
+            .arg(home)
+            .args(args)
+            .env("GIT_INDEX_FILE", &index)
+            .current_dir(home)
+            .output()
+    };
+    let found = (|| -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        let read = git(&["read-tree", "HEAD"])?;
+        if !read.status.success() {
+            return Err(String::from_utf8_lossy(&read.stderr)
+                .trim()
+                .to_string()
+                .into());
+        }
+        // Compares contents, so a file equal to the repository's is not listed.
+        let _ = git(&["update-index", "-q", "--refresh"])?;
+        let out = git(&["diff-files", "--name-only", "-z", "--diff-filter=MT"])?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr)
+                .trim()
+                .to_string()
+                .into());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .split('\0')
+            .filter(|p| !p.is_empty())
+            .map(String::from)
+            .collect())
+    })();
+    let _ = fs::remove_file(&index);
+
+    for rel in found.map_err(|e| format!("cannot list the files already here: {e}"))? {
+        let bytes = fs::read(home.join(&rel)).map_err(|e| format!("cannot read {rel}: {e}"))?;
+        let diff = syncbase::diff_text("", &String::from_utf8_lossy(&bytes));
+        syncbase::keep_replaced(&rel, &diff, Some(&bytes))
+            .map_err(|e| format!("cannot keep your {rel}: {e}"))?;
+        eprintln!(
+            "  \u{26a0} {} was there already and differs: your version is kept in {}",
+            rel,
+            syncbase::replaced_dir().join(&rel).display()
+        );
+    }
+    Ok(())
+}
+
 fn select_machine_name(fleet_path: &Path) -> Result<String, Box<dyn std::error::Error>> {
     if !fleet_path.exists() {
         // No fleet.toml yet — use hostname as default

@@ -7,7 +7,7 @@
 //! question is what git does to a dirty work tree.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 struct Fleet {
@@ -359,5 +359,169 @@ fn another_sessions_staged_file_stays_out_of_the_nightly_commit() {
         f.git(&["diff", "--cached", "--name-only"])
             .contains("notes.md"),
         "still staged"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// A file nit never wrote (2026-12-12). With no record of what nit last wrote there,
+// the nightly took the file for untouched and replaced it with the template, keeping
+// no copy: a config a machine already had was gone the night after someone templated
+// it on another machine.
+// ---------------------------------------------------------------------------
+
+const TMPL: &str = "dotfiles/templates/.config/app/conf.toml.tmpl";
+const CONF: &str = ".config/app/conf.toml";
+
+fn kept_in(home: &Path) -> String {
+    fs::read_dir(home.join(".local/share/nit/replaced").join(CONF))
+        .into_iter()
+        .flatten()
+        .filter_map(|e| Some(e.ok()?.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "diff"))
+        .map(|p| fs::read_to_string(p).unwrap())
+        .collect()
+}
+
+impl Fleet {
+    fn kept(&self) -> String {
+        kept_in(&self.home)
+    }
+
+    fn nit(&self, args: &[&str]) -> Output {
+        self.cmd(env!("CARGO_BIN_EXE_nit"))
+            .env("NIT_SESSION_ANCHOR", "A")
+            .env("NIT_SESSION_STARTED", "t0")
+            .args(args)
+            .output()
+            .unwrap()
+    }
+}
+
+#[test]
+fn the_nightly_leaves_a_file_nit_never_wrote_and_says_so() {
+    let f = Fleet::new();
+    f.write(CONF, "mine = 1\n");
+    f.other_pushes(TMPL, "a = 1\n");
+
+    let out = f.update();
+
+    assert!(out.status.success(), "{}", said(&out));
+    assert_eq!(f.read(CONF), "mine = 1\n", "left as it was");
+    assert!(said(&out).contains(CONF), "and named: {}", said(&out));
+    let st = f.status_json();
+    assert_eq!(st["result"], "ok");
+    assert_eq!(st["templates_skipped_drift"], 1);
+    let status = said(&f.nit(&["status"]));
+    assert!(
+        status.contains("(1 drifted)"),
+        "nit status counts it: {status}"
+    );
+
+    // The way out the message names: apply puts the template over it and keeps a copy
+    // that no later run removes, and the next change to the template arrives by itself.
+    let apply = f.nit(&["apply", CONF]);
+    assert!(apply.status.success(), "{}", said(&apply));
+    assert!(f.read(CONF).contains("a = 1"));
+    f.other_pushes(TMPL, "a = 2\n");
+    assert!(f.update().status.success());
+    assert!(f.read(CONF).contains("a = 2"), "{}", f.read(CONF));
+    assert!(
+        f.kept().contains("mine = 1"),
+        "still there after the nightly"
+    );
+    let status = said(&f.nit(&["status"]));
+    assert!(
+        status.contains("(0 drifted)"),
+        "nothing is skipped now: {status}"
+    );
+}
+
+#[test]
+fn a_hand_edit_a_commit_replaced_is_still_kept_after_the_nightly() {
+    let f = Fleet::new();
+    f.write(TMPL, "a = 1\n");
+    assert!(f.nit(&["add", TMPL]).status.success());
+    assert!(f.nit(&["commit", "-m", "template"]).status.success());
+    f.write(CONF, &format!("{}b = 9\n", f.read(CONF)));
+    f.write(TMPL, "a = 2\n");
+    assert!(f.nit(&["add", TMPL]).status.success());
+    assert!(!f.nit(&["commit", "-m", "over it"]).status.success());
+    assert!(f.nit(&["commit", "-m", "over it"]).status.success());
+    assert!(f.nit(&["push"]).status.success());
+    assert!(f.kept().contains("b = 9"));
+
+    let out = f.update();
+
+    assert!(out.status.success(), "{}", said(&out));
+    assert!(
+        f.kept().contains("b = 9"),
+        "the nightly keeps it: {}",
+        said(&out)
+    );
+}
+
+#[test]
+fn a_file_nit_never_wrote_that_equals_the_template_is_taken_over() {
+    let f = Fleet::new();
+    f.write(
+        CONF,
+        "# Managed by nit — edit templates/conf.toml instead\na = 1\n",
+    );
+    f.other_pushes(TMPL, "a = 1\n");
+
+    let out = f.update();
+
+    assert!(out.status.success(), "{}", said(&out));
+    assert_eq!(f.kept(), "", "nothing to keep");
+    f.other_pushes(TMPL, "a = 2\n");
+    assert!(f.update().status.success());
+    assert!(f.read(CONF).contains("a = 2"), "nit manages it now");
+}
+
+#[test]
+fn bootstrap_keeps_what_its_first_deploy_replaces() {
+    let f = Fleet::new();
+    f.other_pushes(TMPL, "a = 1\n");
+    let remote = f.root.join("remote.git");
+    let fresh = f.root.join("fresh");
+    fs::create_dir_all(fresh.join(".config/nit")).unwrap();
+    fs::create_dir_all(fresh.join(".config/app")).unwrap();
+    fs::write(
+        fresh.join(".config/nit/local.toml"),
+        "machine = \"testbox\"\n",
+    )
+    .unwrap();
+    fs::write(fresh.join(CONF), "mine = 1\n").unwrap();
+    // A plain file the checkout replaces, and one that already is the repository's.
+    fs::write(fresh.join("notes.md"), b"my own notes \xff\n").unwrap();
+    fs::create_dir_all(fresh.join(".hammerspoon")).unwrap();
+    fs::write(fresh.join(".hammerspoon/init.lua"), "-- base\n").unwrap();
+
+    let out = f
+        .cmd(env!("CARGO_BIN_EXE_nit"))
+        .env("HOME", &fresh)
+        .args(["bootstrap", remote.to_str().unwrap()])
+        .output()
+        .unwrap();
+
+    assert!(out.status.success(), "{}", said(&out));
+    let conf = fs::read_to_string(fresh.join(CONF)).unwrap();
+    assert!(conf.contains("a = 1"), "{conf}\n{}", said(&out));
+    assert!(
+        kept_in(&fresh).contains("mine = 1"),
+        "the file it replaced is kept: {}",
+        said(&out)
+    );
+    assert_eq!(fs::read_to_string(fresh.join("notes.md")).unwrap(), "one\n");
+    let kept = fresh.join(".local/share/nit/replaced");
+    let notes = fs::read_dir(kept.join("notes.md"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|x| x == "orig"))
+        .expect("the plain file it replaced is kept");
+    assert_eq!(fs::read(notes).unwrap(), b"my own notes \xff\n");
+    assert!(
+        !kept.join(".hammerspoon/init.lua").exists(),
+        "a file equal to the repository's is not listed"
     );
 }

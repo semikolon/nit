@@ -7,14 +7,14 @@
 //! Ack system provides per-PPID commit gates — each CC session writes
 //! only its own ack file, no locks needed.
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use similar::{ChangeTag, TextDiff};
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 // ---------------------------------------------------------------------------
 // Directory helpers
@@ -64,16 +64,6 @@ pub fn write_sync_base(target_rel: &str, content: &str) {
 // Drift detection
 // ---------------------------------------------------------------------------
 
-/// Compare target content against sync-base.
-/// Returns a unified diff string if they differ, None if identical or no base exists.
-pub fn detect_drift(target_rel: &str, target_content: &str) -> Option<String> {
-    let base_content = read_sync_base(target_rel)?;
-    if base_content == target_content {
-        return None;
-    }
-    Some(diff_text(&base_content, target_content))
-}
-
 /// A line diff from `old` to `new`: `-` for lines only in `old`, `+` for lines only
 /// in `new`, a space for lines in both.
 pub fn diff_text(old: &str, new: &str) -> String {
@@ -95,62 +85,180 @@ pub fn diff_text(old: &str, new: &str) -> String {
     output
 }
 
-/// Save a drift diff to the drift directory.
+/// Note that a deploy left this file alone because it holds something the template
+/// would replace (`nit update`). The note only says so (`nit status`, `nit list`); the
+/// file itself is still on disk.
 pub fn save_drift(target_rel: &str, diff: &str) {
     let path = drift_dir().join(format!("{}.diff", target_rel));
     atomic_write(&path, diff);
 }
 
-/// Read a saved drift diff.
-pub fn read_drift(target_rel: &str) -> Option<String> {
-    let path = drift_dir().join(format!("{}.diff", target_rel));
-    fs::read_to_string(path).ok()
-}
-
-/// Dismiss drift: read + delete the drift file. Returns the diff that was dismissed.
-pub fn dismiss_drift(target_rel: &str) -> Result<String, Box<dyn std::error::Error>> {
-    let path = drift_dir().join(format!("{}.diff", target_rel));
-    let diff = fs::read_to_string(&path)
-        .map_err(|e| format!("no drift saved for '{}': {}", target_rel, e))?;
-    fs::remove_file(&path)?;
-    Ok(diff)
-}
-
-/// Clear a drift artifact if present. Idempotent, infallible — no error if
-/// absent (unlike `dismiss_drift`, which is the explicit user-facing
-/// `nit pick --dismiss` and reports the discarded diff).
+/// Clear a skip note if present. Idempotent, infallible.
 ///
-/// This is the missing lifecycle pair for `save_drift`: a drift artifact
-/// must be removed the moment the drift is *resolved*. Before this, a
-/// drift fixed via the recommended "edit the template source" path left
-/// its `.diff` orphaned forever — `list_drifted_files()` is presence-based,
-/// so `nit status` reported phantom drift indefinitely (real incident:
-/// `.zshenv.diff` stale from 2026-05-04 to 2026-05-16). Called on every
-/// clean (no-real-drift) deploy in `cmd_apply`/`cmd_update`, so a
-/// resolved drift now self-heals on the next apply/update of that file.
+/// The lifecycle pair of `save_drift`: the note goes the moment the file is deployed
+/// clean again, so `nit status` cannot report a resolved drift forever (real incident:
+/// a `.zshenv` note stale from 2026-05-04 to 2026-05-16). What a deploy *replaced* is
+/// kept elsewhere (`keep_replaced`): until 2026-12-12 it shared this folder, so the
+/// next nightly deleted every copy within a day.
 pub fn clear_drift(target_rel: &str) {
     let path = drift_dir().join(format!("{}.diff", target_rel));
     let _ = fs::remove_file(&path);
 }
 
-/// List all files with saved drift (returns relative target paths).
+/// Files a deploy left alone (relative target paths), from the skip notes. Most
+/// templates sit in folders (`Library/LaunchAgents/…`), so this walks them all.
 pub fn list_drifted_files() -> Vec<String> {
-    let dir = drift_dir();
-    if !dir.exists() {
-        return Vec::new();
-    }
+    list_drifted_files_in(&drift_dir())
+}
 
-    let mut files = Vec::new();
-    if let Ok(entries) = fs::read_dir(&dir) {
-        for entry in entries.filter_map(|e| e.ok()) {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if let Some(rel) = name.strip_suffix(".diff") {
-                files.push(rel.to_string());
-            }
-        }
-    }
+fn list_drifted_files_in(dir: &Path) -> Vec<String> {
+    let mut files: Vec<String> = walkdir::WalkDir::new(dir)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file())
+        .filter_map(|e| {
+            let rel = e
+                .path()
+                .strip_prefix(dir)
+                .ok()?
+                .to_string_lossy()
+                .to_string();
+            rel.strip_suffix(".diff").map(String::from)
+        })
+        .collect();
     files.sort();
     files
+}
+
+// ---------------------------------------------------------------------------
+// Copies of what a deploy replaced
+// ---------------------------------------------------------------------------
+
+/// ~/.local/share/nit/replaced/<target>/<time>.diff (and .orig for bytes a diff cannot hold)
+pub fn replaced_dir() -> PathBuf {
+    nit_data_dir().join("replaced")
+}
+
+/// A copy of what one deploy replaced.
+pub struct Replaced {
+    pub when: DateTime<Utc>,
+    pub diff: String,
+    /// The exact bytes, when the file was not text.
+    pub original: Option<PathBuf>,
+}
+
+const STAMP: &str = "%Y%m%dT%H%M%S%.6fZ";
+
+/// Keep what a deploy is about to replace. Never overwrites an earlier copy.
+pub fn keep_replaced(target_rel: &str, diff: &str, original: Option<&[u8]>) -> std::io::Result<()> {
+    keep_replaced_in(&replaced_dir(), target_rel, diff, original, Utc::now())
+}
+
+fn keep_replaced_in(
+    root: &Path,
+    target_rel: &str,
+    diff: &str,
+    original: Option<&[u8]>,
+    now: DateTime<Utc>,
+) -> std::io::Result<()> {
+    let dir = root.join(target_rel);
+    fs::create_dir_all(&dir)?;
+    let stamp = now.format(STAMP).to_string();
+    if let Some(bytes) = original {
+        fs::write(dir.join(format!("{stamp}.orig")), bytes)?;
+    }
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dir.join(format!("{stamp}.diff")))?;
+    file.write_all(diff.as_bytes())?;
+    file.sync_all()
+}
+
+/// The copies kept for one target, oldest first.
+pub fn replaced_copies(target_rel: &str) -> Vec<Replaced> {
+    replaced_copies_in(&replaced_dir(), target_rel)
+}
+
+fn replaced_copies_in(root: &Path, target_rel: &str) -> Vec<Replaced> {
+    let dir = root.join(target_rel);
+    let mut copies: Vec<Replaced> = fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let path = e.path();
+            let stamp = path
+                .file_name()?
+                .to_str()?
+                .strip_suffix(".diff")?
+                .to_string();
+            let when = chrono::NaiveDateTime::parse_from_str(&stamp, STAMP)
+                .ok()?
+                .and_utc();
+            let original = dir.join(format!("{stamp}.orig"));
+            Some(Replaced {
+                when,
+                diff: fs::read_to_string(&path).ok()?,
+                original: original.exists().then_some(original),
+            })
+        })
+        .collect();
+    copies.sort_by_key(|c| c.when);
+    copies
+}
+
+/// Delete the copies kept for one target (`nit pick --dismiss`).
+pub fn dismiss_replaced(target_rel: &str) -> std::io::Result<()> {
+    remove_dir_if_there(&replaced_dir().join(target_rel))
+}
+
+fn remove_dir_if_there(dir: &Path) -> std::io::Result<()> {
+    match fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// How long a copy is kept.
+pub const KEEP_REPLACED_DAYS: i64 = 90;
+
+/// Delete copies older than `KEEP_REPLACED_DAYS`; returns how many.
+pub fn prune_replaced() -> usize {
+    prune_replaced_in(
+        &replaced_dir(),
+        Utc::now() - chrono::Duration::days(KEEP_REPLACED_DAYS),
+    )
+}
+
+fn prune_replaced_in(root: &Path, before: DateTime<Utc>) -> usize {
+    let mut pruned = 0;
+    for entry in walkdir::WalkDir::new(root)
+        .contents_first(true)
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
+        let path = entry.path();
+        if entry.file_type().is_dir() {
+            if path != root {
+                let _ = fs::remove_dir(path); // only an empty one goes
+            }
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(stamp) = name.strip_suffix(".diff").or(name.strip_suffix(".orig")) else {
+            continue;
+        };
+        let Ok(when) = chrono::NaiveDateTime::parse_from_str(stamp, STAMP) else {
+            continue;
+        };
+        if when.and_utc() < before && fs::remove_file(path).is_ok() && name.ends_with(".diff") {
+            pruned += 1;
+        }
+    }
+    pruned
 }
 
 // ---------------------------------------------------------------------------
@@ -515,10 +623,13 @@ unsafe extern "C" {
 
 /// Compute SHA256 hash of content, returned as "sha256:<hex>".
 pub fn hash_content(content: &str) -> String {
+    hash_bytes(content.as_bytes())
+}
+
+pub fn hash_bytes(content: &[u8]) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(content.as_bytes());
-    let result = hasher.finalize();
-    format!("sha256:{}", hex::encode(result))
+    hasher.update(content);
+    format!("sha256:{}", hex::encode(hasher.finalize()))
 }
 
 // ---------------------------------------------------------------------------
@@ -679,13 +790,12 @@ mod tests {
         assert_eq!(unquote_c_path("\""), "\"", "a lone quote is a name");
     }
 
-    /// Helper: create a test sync-base/drift/acks environment in a temp dir.
+    /// Helper: create a test sync-base/acks environment in a temp dir.
     /// Returns the temp dir (must be kept alive for the test duration).
     /// Overrides the directory functions by using the returned paths directly.
     struct TestEnv {
         _dir: tempfile::TempDir,
         sync_base: PathBuf,
-        drift: PathBuf,
         acks: PathBuf,
     }
 
@@ -693,15 +803,12 @@ mod tests {
         fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
             let sync_base = dir.path().join("sync-base");
-            let drift = dir.path().join("drift");
             let acks = dir.path().join("acks");
             fs::create_dir_all(&sync_base).unwrap();
-            fs::create_dir_all(&drift).unwrap();
             fs::create_dir_all(&acks).unwrap();
             TestEnv {
                 _dir: dir,
                 sync_base,
-                drift,
                 acks,
             }
         }
@@ -717,66 +824,6 @@ mod tests {
 
         fn read_base(&self, rel: &str) -> Option<String> {
             fs::read_to_string(self.sync_base.join(rel)).ok()
-        }
-
-        fn detect_drift(&self, rel: &str, target_content: &str) -> Option<String> {
-            let base = self.read_base(rel)?;
-            if base == target_content {
-                return None;
-            }
-            let diff = TextDiff::from_lines(base.as_str(), target_content);
-            let mut output = String::new();
-            for change in diff.iter_all_changes() {
-                let sign = match change.tag() {
-                    ChangeTag::Delete => "-",
-                    ChangeTag::Insert => "+",
-                    ChangeTag::Equal => " ",
-                };
-                output.push_str(sign);
-                output.push_str(change.as_str().unwrap_or(""));
-                if !change.as_str().unwrap_or("").ends_with('\n') {
-                    output.push('\n');
-                }
-            }
-            Some(output)
-        }
-
-        fn save_drift(&self, rel: &str, diff: &str) {
-            let path = self.drift.join(format!("{}.diff", rel));
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent).unwrap();
-            }
-            atomic_write(&path, diff);
-        }
-
-        fn read_drift(&self, rel: &str) -> Option<String> {
-            fs::read_to_string(self.drift.join(format!("{}.diff", rel))).ok()
-        }
-
-        fn dismiss_drift(&self, rel: &str) -> Result<String, Box<dyn std::error::Error>> {
-            let path = self.drift.join(format!("{}.diff", rel));
-            let diff = fs::read_to_string(&path)?;
-            fs::remove_file(&path)?;
-            Ok(diff)
-        }
-
-        // Mirrors syncbase::clear_drift — idempotent, infallible.
-        fn clear_drift(&self, rel: &str) {
-            let _ = fs::remove_file(self.drift.join(format!("{}.diff", rel)));
-        }
-
-        fn list_drifted(&self) -> Vec<String> {
-            let mut files = Vec::new();
-            if let Ok(entries) = fs::read_dir(&self.drift) {
-                for entry in entries.filter_map(|e| e.ok()) {
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    if let Some(rel) = name.strip_suffix(".diff") {
-                        files.push(rel.to_string());
-                    }
-                }
-            }
-            files.sort();
-            files
         }
 
         // Ack helpers that operate on the test directory
@@ -877,116 +924,79 @@ mod tests {
         assert_eq!(env.read_base(".zshenv"), Some("new content\n".to_string()));
     }
 
+    // ─── Skip notes and the copies of what a deploy replaced ──────────
+
     #[test]
-    fn test_detect_drift_no_base() {
-        let env = TestEnv::new();
-        // No sync-base exists → no drift (first deploy)
-        let drift = env.detect_drift(".zshenv", "some content\n");
-        assert!(drift.is_none());
+    fn a_skip_note_in_a_folder_is_listed() {
+        // `Library/LaunchAgents/…` is where most templates deploy; the old listing
+        // read only the top folder, so a skipped LaunchAgent never reached `nit status`.
+        let dir = tempfile::TempDir::new().unwrap();
+        for rel in [
+            ".zshenv.diff",
+            "Library/LaunchAgents/x.plist.diff",
+            "stray.txt",
+        ] {
+            let path = dir.path().join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "+x\n").unwrap();
+        }
+        assert_eq!(
+            list_drifted_files_in(dir.path()),
+            [".zshenv", "Library/LaunchAgents/x.plist"]
+        );
+        assert!(list_drifted_files_in(&dir.path().join("none")).is_empty());
     }
 
     #[test]
-    fn test_detect_drift_no_change() {
-        let env = TestEnv::new();
-        let content = "export PATH=/usr/bin\n";
-        env.write_base(".zshenv", content);
-        let drift = env.detect_drift(".zshenv", content);
-        assert!(drift.is_none());
+    fn every_replacement_keeps_its_own_copy() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let rel = "Library/LaunchAgents/x.plist";
+        let t0 = Utc::now();
+        keep_replaced_in(dir.path(), rel, "+first\n", None, t0).unwrap();
+        keep_replaced_in(
+            dir.path(),
+            rel,
+            "+second\n",
+            Some(b"bplist00\xff"),
+            t0 + chrono::Duration::seconds(1),
+        )
+        .unwrap();
+
+        let copies = replaced_copies_in(dir.path(), rel);
+        let diffs: Vec<&str> = copies.iter().map(|c| c.diff.as_str()).collect();
+        assert_eq!(diffs, ["+first\n", "+second\n"], "oldest first, none lost");
+        assert!(copies[0].original.is_none());
+        let original = copies[1].original.as_ref().unwrap();
+        assert_eq!(
+            fs::read(original).unwrap(),
+            b"bplist00\xff",
+            "byte for byte"
+        );
     }
 
     #[test]
-    fn test_detect_drift_with_change() {
-        let env = TestEnv::new();
-        env.write_base(".zshenv", "line1\nline2\n");
-        let drift = env.detect_drift(".zshenv", "line1\nline2\nline3\n");
-        assert!(drift.is_some());
-        let diff = drift.unwrap();
-        assert!(diff.contains("+line3"));
+    fn a_copy_is_never_written_over() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let now = Utc::now();
+        keep_replaced_in(dir.path(), "f", "+one\n", None, now).unwrap();
+        assert!(keep_replaced_in(dir.path(), "f", "+two\n", None, now).is_err());
+        assert_eq!(replaced_copies_in(dir.path(), "f")[0].diff, "+one\n");
     }
 
     #[test]
-    fn test_detect_drift_deletion() {
-        let env = TestEnv::new();
-        env.write_base(".zshenv", "line1\nline2\nline3\n");
-        let drift = env.detect_drift(".zshenv", "line1\nline3\n");
-        assert!(drift.is_some());
-        let diff = drift.unwrap();
-        assert!(diff.contains("-line2"));
-    }
+    fn only_copies_older_than_the_limit_are_pruned() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let now = Utc::now();
+        let old = now - chrono::Duration::days(KEEP_REPLACED_DAYS + 1);
+        keep_replaced_in(dir.path(), "a/old", "+old\n", Some(b"\xff"), old).unwrap();
+        keep_replaced_in(dir.path(), "a/new", "+new\n", None, now).unwrap();
 
-    #[test]
-    fn test_save_and_read_drift() {
-        let env = TestEnv::new();
-        let diff = "+line3\n-line2\n";
-        env.save_drift(".zshenv", diff);
-        assert_eq!(env.read_drift(".zshenv"), Some(diff.to_string()));
+        let cutoff = now - chrono::Duration::days(KEEP_REPLACED_DAYS);
+        assert_eq!(prune_replaced_in(dir.path(), cutoff), 1);
+        assert!(replaced_copies_in(dir.path(), "a/old").is_empty());
+        assert!(!dir.path().join("a/old").exists(), "no empty folder left");
+        assert_eq!(replaced_copies_in(dir.path(), "a/new").len(), 1);
     }
-
-    #[test]
-    fn test_read_drift_nonexistent() {
-        let env = TestEnv::new();
-        assert_eq!(env.read_drift(".nonexistent"), None);
-    }
-
-    #[test]
-    fn test_dismiss_drift() {
-        let env = TestEnv::new();
-        let diff = "+added line\n";
-        env.save_drift(".zshenv", diff);
-        let dismissed = env.dismiss_drift(".zshenv").unwrap();
-        assert_eq!(dismissed, diff);
-        // Should be gone after dismiss
-        assert_eq!(env.read_drift(".zshenv"), None);
-    }
-
-    #[test]
-    fn test_dismiss_drift_nonexistent() {
-        let env = TestEnv::new();
-        let result = env.dismiss_drift(".nonexistent");
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_clear_drift_removes_existing() {
-        // The lifecycle-pair fix: a resolved drift's artifact must be
-        // removed so list_drifted_files() can't phantom-report it.
-        let env = TestEnv::new();
-        env.save_drift(".zshenv", "+stale\n");
-        assert_eq!(env.read_drift(".zshenv"), Some("+stale\n".to_string()));
-        env.clear_drift(".zshenv");
-        assert_eq!(env.read_drift(".zshenv"), None);
-        assert!(env.list_drifted().is_empty());
-    }
-
-    #[test]
-    fn test_clear_drift_nonexistent_is_noop() {
-        // Unlike dismiss_drift (errors if absent), clear_drift is
-        // idempotent + infallible — it runs on EVERY clean deploy, the
-        // vast majority of which never had a drift artifact.
-        let env = TestEnv::new();
-        env.clear_drift(".never-existed"); // must not panic / error
-        assert_eq!(env.read_drift(".never-existed"), None);
-    }
-
-    #[test]
-    fn test_list_drifted_files_empty() {
-        let env = TestEnv::new();
-        assert!(env.list_drifted().is_empty());
-    }
-
-    #[test]
-    fn test_list_drifted_files_multiple() {
-        let env = TestEnv::new();
-        env.save_drift(".zshenv", "+drift1\n");
-        env.save_drift(".gitconfig", "+drift2\n");
-        env.save_drift(".zprofile", "+drift3\n");
-        let drifted = env.list_drifted();
-        assert_eq!(drifted, vec![".gitconfig", ".zprofile", ".zshenv"]);
-    }
-
-    // -----------------------------------------------------------------------
-    // Ack system tests
-    // -----------------------------------------------------------------------
 
     #[test]
     fn test_ack_write_and_read() {

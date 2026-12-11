@@ -8,23 +8,18 @@ their deploy and the fix for staging part of a file, with their full reasoning, 
 
 ---
 
-## A file nit never wrote: three ways it is replaced unseen, and one stop that guards nothing
+## The commit stop that guards nothing
 
-Found 2026-12-11, each confirmed with a sandbox test (proposed fix awaiting Fredrik's yes):
-- **`nit update` replaces a file nit never wrote and keeps no copy.** With no sync-base (nit's copy of what it last wrote there), `is_real_drift`
-  is false, so the nightly deploys the render and clears any saved diff ("1 deployed, 0 skipped").
-  Wanted: skip it and keep a copy, as for drift.
-- **`nit apply` does the same.** Wanted: keep a copy, as the commit does.
-- **`nit add <deployed file>` and `nit add .` record a review without showing the diff**, so the next
-  `nit commit` replaces a hand edit in one call (the old text is kept as a diff). A leftover from the
-  gate before 066fea0. Wanted: only the commit gate and `nit pick`, which print the diff, record one.
-- **The commit stop for a file nit never wrote fired twice since 2026-10-18, both times on a session's
-  own hand-written LaunchAgent that parsed to the same plist as the render;** one session never saw
-  the diff (`| tail -2`) and re-ran. Proposed: a plist or TOML target that parses to the same value as
-  the render deploys without the stop, its old text kept as a diff and named in one line.
-
-Also: `cmd_commit` deploys secrets twice (two identical blocks); the header nit writes into a target
-names `templates/<file name>` without its folders or `.tmpl`.
+- [ ] **A template whose render parses to the same plist or TOML as the file it would replace could deploy
+  without the stop** (awaiting Fredrik's word). The stop for a file nit never wrote fired twice since
+  2026-10-18, both times on a session's own hand-written LaunchAgent that parsed to the same plist as the
+  render; one session never saw the diff (`| tail -2`) and re-ran. It would compare parsed values
+  (`plist` crate, and the `toml` crate already here), keep the old text, and say so in one line. Not by "this
+  session wrote it": that passes exactly when the render differs from the file the session tested. Not by
+  ignoring whitespace or comments in general: whitespace means something in YAML and Python.
+- [ ] **The header nit writes into a target names `templates/<file name>`**, without its folders or `.tmpl`.
+  Fixing it changes every rendered file, so the next deploy rewrites all of them and reloads every
+  LaunchAgent whose trigger watches one: do it when that is wanted anyway.
 
 ## Removing a folder takes three tries
 
