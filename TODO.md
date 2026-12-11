@@ -30,10 +30,13 @@ Wanted: `nit commit -- <dir>` takes the session's staged entries under that dire
 
 ## Staging and commit
 
-- [ ] **Shannon takes nit `bd24a2d`** (the Mac and Darwin run it, checked 2026-12-06). Shannon is not on the network;
-  its copy is not staged yet: Darwin's nightly rebuild of 6 December installed bd24a2d without the cross-stage
-  (`~/.local/share/nit/prebuilt/` holds up to `1b8ce4f`). Before Shannon is plugged in, run
-  `~/dotfiles/scripts/stage-nit-prebuilt.sh bd24a2d84dbe354c2fc354488c165b6c493a4122` on Darwin (a cross build: Darwin's
+- [ ] **Roll out `1a1cef6`** (a deploy replaces nothing unseen or unkept; built and tested, on no machine yet):
+  put its SHA in dotfiles' `.nit-version` and `nit commit` it, which rebuilds nit on the Mac at once and on
+  Darwin at its next nightly. Awaits Fredrik's yes.
+- [ ] **Shannon takes the nit pinned in dotfiles' `.nit-version`.** Shannon is not on the network; its copy is
+  not staged: Darwin's nightly rebuild installs a new pin without the cross-stage
+  (`~/.local/share/nit/prebuilt/` held up to `1b8ce4f` on 6 December). Before Shannon is plugged in, run
+  `~/dotfiles/scripts/stage-nit-prebuilt.sh <the pinned SHA>` on Darwin (a cross build: Darwin's
   memory check first); then Shannon's `rebuild-nit` fetches it: check with `ssh shannon nit --version`.
 - [ ] **`nit add --mine` takes another session's line that this session's command only quotes** (a search for
   it, or an edit script anchored on it; design doc § Staging only this session's lines, *Where the rule is
