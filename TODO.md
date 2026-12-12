@@ -27,6 +27,9 @@ Wanted: `nit commit -- <dir>` takes the session's staged entries under that dire
 
 ## Staging and commit
 
+- [ ] **Roll out `a847882`** (Fredrik's yes 2026-12-12; a session's permission check refused the commit). Its SHA
+  is written in dotfiles' `.nit-version` on the Mac, not committed. Committing that file with nit rebuilds nit on
+  the Mac at once and on Darwin at its next nightly; then check `nit --version` on both and delete this item.
 - [ ] **Shannon takes the nit pinned in dotfiles' `.nit-version`.** Shannon is not on the network; its copy is
   not staged: Darwin's nightly rebuild installs a new pin without the cross-stage
   (`~/.local/share/nit/prebuilt/` held up to `1b8ce4f` on 6 December). Before Shannon is plugged in, run

@@ -1394,7 +1394,8 @@ fn dismissing_prints_and_removes_every_kept_copy() {
 // The pair is real, from 2026-12-11; only the home path and the label's owner are changed.
 // ---------------------------------------------------------------------------
 
-const AGENT: &str = "Library/LaunchAgents/com.example.imessage-contacts-patch.plist";
+// Not in ~/Library/LaunchAgents, which nit leaves alone on Linux.
+const AGENT: &str = ".config/agents/com.example.imessage-contacts-patch.plist";
 const BY_HAND: &str = include_str!("fixtures/agent_by_hand.plist");
 const RENDERED: &str = include_str!("fixtures/agent_rendered.plist");
 
