@@ -27,10 +27,6 @@ Wanted: `nit commit -- <dir>` takes the session's staged entries under that dire
 
 ## Staging and commit
 
-- [ ] **Darwin takes `a847882`** (Fredrik's yes 2026-12-12). The Mac runs it since that night; Shannon's copy is staged
-  on Darwin. Its SHA is written in dotfiles' `.nit-version` on the Mac but not committed: a session's permission
-  check refused the commit. Once it is committed and pushed, Darwin rebuilds at its next nightly; then check
-  `nit --version` there and delete this item.
 - [ ] **nit crashes when its output is cut by `head`.** Printing to a closed pipe panics (*failed printing to stdout:
   Broken pipe*; seen 2026-12-12 with `nit pick … | head -5` and `nit list | rg …`). Sessions cut output all the time, and
   `nit commit 2>&1 | head` would stop wherever it stood, possibly between the git commit and the deploy or before
@@ -41,11 +37,11 @@ Wanted: `nit commit -- <dir>` takes the session's staged entries under that dire
   Met 2026-12-12: an uncommitted `.nit-version` rebuilt nit on the Mac when an unrelated session committed.
   `nit update` already lets such triggers wait (`skip_for_triggers`). Wanted: the commit does the same for watched
   files that differ from HEAD after it.
-- [ ] **Shannon takes the nit pinned in dotfiles' `.nit-version`.** Shannon is not on the network; its copy is
-  not staged: Darwin's nightly rebuild installs a new pin without the cross-stage
-  (`~/.local/share/nit/prebuilt/` held up to `1b8ce4f` on 6 December). Before Shannon is plugged in, run
-  `~/dotfiles/scripts/stage-nit-prebuilt.sh <the pinned SHA>` on Darwin (a cross build: Darwin's
-  memory check first); then Shannon's `rebuild-nit` fetches it: check with `ssh shannon nit --version`.
+- [ ] **Shannon takes the nit pinned in dotfiles' `.nit-version`.** The Mac and Darwin run `a847882` (checked 2026-12-12)
+  and Shannon's copy of it is staged on Darwin, so Shannon's `rebuild-nit` fetches it once it is on the network: check
+  with `ssh shannon nit --version`. A new pin before then needs its own copy: Darwin's nightly rebuild installs a pin
+  without building Shannon's, so run `~/dotfiles/scripts/stage-nit-prebuilt.sh <the pinned SHA>` (Darwin's memory
+  check first).
 - [ ] **`nit add --mine` takes another session's line that this session's command only quotes** (a search for
   it, or an edit script anchored on it; design doc § Staging only this session's lines, *Where the rule is
   wrong*). Wanted: a rule that tells a command that writes a line from one that only names it. Until then the
