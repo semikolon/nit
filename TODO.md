@@ -11,8 +11,8 @@ their deploy and the fix for staging part of a file, with their full reasoning, 
 ## The header in a rendered file
 
 - [ ] **The header nit writes into a target names `templates/<file name>`**, without its folders or `.tmpl`.
-  Fixing it changes every rendered file, so the next deploy rewrites all of them and reloads every
-  LaunchAgent whose trigger watches one: do it when that is wanted anyway.
+  Fixing it changes every rendered file, so the next deploy rewrites all of them and sets off the triggers that
+  watch them (the LaunchAgent reload watches every deployed plist): do it when that is wanted anyway.
 
 - [ ] **A `.plist.disabled` gets a `#` header**, which is not a comment in a plist, so `plutil` refuses the file
   (*Unexpected character #*; four on the Mac). An agent enabled by renaming its file would not load. Wanted:
@@ -27,17 +27,21 @@ Wanted: `nit commit -- <dir>` takes the session's staged entries under that dire
 
 ## Staging and commit
 
+- [ ] **Roll out `11addae`** (cut output no longer stops a commit half way). It waits for Fredrik: a session's
+  permission check refuses the version commit, and he has the command. Until then the Mac and Darwin run `a847882`,
+  where `nit commit … | head` can make the commit, exit 101 and deploy nothing. Next: its SHA in dotfiles'
+  `.nit-version`, committed and pushed by him or on his yes; then Shannon's copy, the item below.
+- [ ] **Shannon takes the nit pinned in dotfiles' `.nit-version`.** Its copy of `a847882` is staged on Darwin, so
+  Shannon's `rebuild-nit` fetches it once it is on the network: check with `ssh shannon nit --version`. Each new pin
+  needs its own copy, since Darwin's nightly rebuild installs a pin without building Shannon's: run
+  `~/dotfiles/scripts/stage-nit-prebuilt.sh <the pinned SHA>` (a minute's build; Darwin's load and memory first).
 - [ ] **A commit runs triggers on another session's uncommitted edit.** `nit commit` hashes every trigger's watched
-  files as they are on disk, so an edit nobody committed runs its trigger at the next session's template commit.
-  Met 2026-12-12: an uncommitted `.nit-version` rebuilt nit on the Mac when an unrelated session committed.
-  `nit update` already lets such triggers wait (`skip_for_triggers`). Doing the same in the commit has a cost: one
-  trigger watches every LaunchAgent template, so another session's half-done agent would hold back the reload of
-  the one just committed. Open: wait only when no watched file is in this commit, or hash what HEAD holds.
-- [ ] **Shannon takes the nit pinned in dotfiles' `.nit-version`.** The Mac and Darwin run `a847882` (checked 2026-12-12)
-  and Shannon's copy of it is staged on Darwin, so Shannon's `rebuild-nit` fetches it once it is on the network: check
-  with `ssh shannon nit --version`. A new pin before then needs its own copy: Darwin's nightly rebuild installs a pin
-  without building Shannon's, so run `~/dotfiles/scripts/stage-nit-prebuilt.sh <the pinned SHA>` (Darwin's memory
-  check first).
+  files as they are on disk, so an edit nobody committed goes live at anyone's next template commit. An edited,
+  uncommitted `.nit-version` rebuilt nit on the Mac that way, after the session that edited it had been refused the
+  commit; `rebuild-nit.sh` says that commit is the opt-in, and today it is not. Until this is fixed, a watched file
+  left edited counts as released. `nit update` lets such triggers wait (`skip_for_triggers`). The session's view, not
+  ruled on: for a watched file git tracks, go by what HEAD holds, so an uncommitted edit neither starts a trigger nor
+  holds one back; for one it does not track (the deployed plists `30-reload-launchagents` watches), by the disk as now.
 - [ ] **`nit add --mine` takes another session's line that this session's command only quotes** (a search for
   it, or an edit script anchored on it; design doc § Staging only this session's lines, *Where the rule is
   wrong*). Wanted: a rule that tells a command that writes a line from one that only names it. Until then the
@@ -48,8 +52,8 @@ Wanted: `nit commit -- <dir>` takes the session's staged entries under that dire
   on disk, with nothing missing, would mean the base is recorded wrong.
 - [ ] **`bootstrap.rs` still drops git's exit status** in three places (the pull, the clone step and
   `checkout --force`), written `exec_git_with(..)?` as the commit once was. Bootstrap runs once per
-  machine and overwrites files, so it wants its own tests before the calls are swapped for
-  `git::run_git_with`.
+  machine and overwrites files; one end-to-end test covers what it keeps (`tests/update_flow.rs`). A failing
+  pull and a failing checkout want theirs before the calls are swapped for `git::run_git_with`.
 - [ ] **A staged path that no live session owns is not told apart from one a session is working on.**
   The record of what a session staged dies with the session. Such a path aborts every nightly
   `nit update` as drift, and `nit status` shows it as staged like any other. Wanted: `nit status` and
@@ -57,10 +61,11 @@ Wanted: `nit commit -- <dir>` takes the session's staged entries under that dire
 
 - [ ] **`nit add --with "<text>"` stages only the added lines that hold the text, and no removed line.** A
   session that names one phrase of a paragraph it wrote commits that one line; the rest of the paragraph
-  stays uncommitted with nothing said (found 5 December 2026 in a Fyr session: three dotfiles notes had only
+  stays uncommitted with nothing said (three dotfiles notes had only
   their first line committed for two days). And an edit that replaces a line commits the new line while the
   old one stays in the committed copy. To build: `--with` takes the whole hunk a matching line stands in,
-  removed lines included, or says how many lines of that hunk it left behind. **State it left:**
+  removed lines included (a replaced line as its pair, the `-` with its `+`; a list in dotfiles held each case twice
+  until the file was committed whole), or says how many lines of that hunk it left behind. **State it left:**
   `.claude/skills/zoom-out/SKILL.md` is committed with two old lines beside their replacements (the lines
   starting *live (\*"+3 more* and *Yours to decide: each with*); the copy on disk is right, and the rest of
   that file's uncommitted hunk holds another session's lines (the buckets *Built, not running* and
@@ -75,7 +80,7 @@ log committed by its writer with a union merge. Rulings: design doc § 10.4.
 
 - [ ] **Add a SILENCE condition** (doc §11.4, §12.4): health from the AGE of the last success,
   not the last record; ideally a fleet check on Darwin that also sees a machine gone quiet.
-  Shannon's last successful sync was 2026-06-27 with status `ok` when this was written.
+  Shannon once showed `ok` for ten weeks after its last sync.
 - [ ] **Is a Codex thread still open?** The queue reads Codex transcripts but prints such writers as
   `codex`, neither running nor ended, because no record of open threads was found. Looked at and ruled
   out: `~/.codex/process_manager/chat_processes.json` lists shell processes Codex started (its entries
@@ -90,5 +95,3 @@ log committed by its writer with a union merge. Rulings: design doc § 10.4.
   `scripts/stage-nit-prebuilt.sh` in dotfiles) as an interim. The end state is the GitHub Actions
   release path `design.md` already intends: `release.yml` cross-builds aarch64, x86_64 and arm64-darwin,
   and a `.nit-version` bump points at a downloadable artifact.
-
-- [ ] **`nit add --with <text>` on a changed line stages the new line but not the removal of the old one** (found 3 December 2026 in the dotfiles judge session): renaming two tuple labels in `~/.claude/hooks/jev_eval/judge_live_moments.py` and staging with `--with "<new label>"` committed both the old and the new lines, so the list held each case twice until the file was committed whole. A replaced line should stage as its pair: the `-` it replaces with the `+` the text names.

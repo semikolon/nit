@@ -74,7 +74,7 @@ nit enforces this structurally:
 - **A refused commit is reported as refused**: `nit commit` fails when git does, and keeps the session's record of what it staged, so the same command can be run again once the cause is gone.
 - **Merges and amends without raw git**: while a merge is under way `nit commit` concludes it from the shared index, where git keeps the merge (the session scope does not apply there, and nit says so). `nit commit --amend` folds this session's staged paths into the last commit, or rewords it, and is refused when the last commit is another session's or already on the remote.
 - **No auto-merge**: drift is saved for conscious review, never silently incorporated. You decide what's junk and what's valuable.
-- **No interactive prompts**: all output to stderr. No TTY input, ever. Agents and humans use the same interface.
+- **No interactive prompts**: no TTY input, ever. Agents and humans use the same interface.
 - **Cut output changes nothing nit does**: `nit commit … | head -5` closes the pipe while nit is working. The commit, its deploy and its triggers still run to the end. Only a diff that could not be printed does not count as seen.
 - **Smart `nit add`**: detects template targets and redirects to staging the source — agents don't need to know which files are templates.
 
@@ -188,8 +188,8 @@ The safer default is the one with the recoverable failure mode.
 ```
 $ nit update
 
-  ⚠ Skipped ~/.zshenv — target has local drift
-  Deployed 9/10 templates. 1 skipped (drift).
+nit: ⚠ Skipped .zshenv — target has local drift
+nit update: 9 deployed, 1 skipped (drift)
 ```
 
 On fleet machines, `nit update` **skips** drifted targets entirely — your hotfix is preserved. On your dev machine, `nit commit` would overwrite the drift but save it first. Either way, nothing is lost.
@@ -269,6 +269,8 @@ nit: commit stopped: the template would change ThrottleInterval 60 → 30 in Lib
 **The same settings do not stop a commit.** When the deployed file is a plist, TOML or JSON file and holds the same keys and values as the render, only its comments, order or layout would go. Then the commit deploys, keeps the old text, and says so in one line. This is the usual case of an agent that writes a LaunchAgent by hand, sees it run, and then makes a template of it. A file nit cannot parse is compared as text. (`nit update` still leaves such a file alone: a comment someone added on that machine is an edit, and at night nobody reads the line.)
 
 An ack covers exactly the version that was shown: edit the deployed file again and it is shown again. Your own edits to the template source are never a reason to stop.
+
+Why it stops when it does, and what was weighed instead: `docs/what_a_deploy_may_replace.md`.
 
 ### One session's look does not count for another
 
@@ -463,7 +465,7 @@ strategy = "bare"  # "bare" (default) or "home"
 
 - **No auto-merge, ever.** "Clean merge" ≠ "correct merge." Source is the single source of truth for templates. Drift is saved, never incorporated automatically.
 - **Only a printed diff counts as a look.** A deploy over an edit needs a session that was shown that edit; naming the file is not showing it.
-- **No interactive prompts.** No TTY input, ever. All output to stderr. Agents read errors, use their editor, re-run. Humans and AI agents use the same interface.
+- **No interactive prompts.** No TTY input, ever. Agents read errors, use their editor, re-run. Humans and AI agents use the same interface.
 - **Gates that resolve themselves.** Blocking gates get bypassed under pressure, and a gate that stops for nothing trains people to re-run without reading. nit's commit gate stops only when a deploy could lose something, shows it and writes an ack, then proceeds on the second run. No discipline required for safety.
 - **Proportional friction.** Plain files: zero nit-specific overhead. Templates without drift: auto-proceed. Templates with drift: one extra run. The friction matches the risk.
 - **Source wins is the safe default.** Wrongly discarding drift is recoverable (drift is saved). Wrongly merging junk is contamination (silent, hard to detect). Choose the recoverable failure mode.
@@ -491,7 +493,7 @@ Or download pre-built binaries from [GitHub Releases](https://github.com/semikol
 
 ## Status
 
-**Work in progress.** Core implementation complete: config loading, template rendering, sync-base drift detection, ack system, age encryption, hash-based triggers, all CLI commands, bootstrap, permissions, GitHub Actions CI. 129 tests passing. Migration tooling ready. Currently in pre-migration testing.
+In daily use on the author's machines, macOS and Linux, with a nightly `nit update` on each. `cargo test` runs the commit, update and bootstrap flows end to end against real git; CI runs it on both systems.
 
 ## Companion: hemma
 
