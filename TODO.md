@@ -27,21 +27,19 @@ Wanted: `nit commit -- <dir>` takes the session's staged entries under that dire
 
 ## Staging and commit
 
-- [ ] **Roll out `11addae`** (cut output no longer stops a commit half way). It waits for Fredrik: a session's
-  permission check refuses the version commit, and he has the command. Until then the Mac and Darwin run `a847882`,
-  where `nit commit … | head` can make the commit, exit 101 and deploy nothing. Next: its SHA in dotfiles'
-  `.nit-version`, committed and pushed by him or on his yes; then Shannon's copy, the item below.
-- [ ] **Shannon takes the nit pinned in dotfiles' `.nit-version`.** Its copy of `a847882` is staged on Darwin, so
-  Shannon's `rebuild-nit` fetches it once it is on the network: check with `ssh shannon nit --version`. Each new pin
-  needs its own copy, since Darwin's nightly rebuild installs a pin without building Shannon's: run
-  `~/dotfiles/scripts/stage-nit-prebuilt.sh <the pinned SHA>` (a minute's build; Darwin's load and memory first).
+- [ ] **Shannon takes the nit pinned in dotfiles' `.nit-version`.** The Mac and Darwin run `11addae` (checked 2026-12-13)
+  and Shannon's copy is staged on Darwin, so its `rebuild-nit` fetches it once it is on the network (waits for Fredrik
+  to plug it in): check with `ssh shannon nit --version`. Darwin's 03:00 run builds that copy for each new pin since
+  its script finds `cross`; the first pin after this shows whether it does: `ssh darwin ls ~/.local/share/nit/prebuilt`.
+  By hand: `~/dotfiles/scripts/stage-nit-prebuilt.sh <the pinned SHA>`.
 - [ ] **A commit runs triggers on another session's uncommitted edit.** `nit commit` hashes every trigger's watched
   files as they are on disk, so an edit nobody committed goes live at anyone's next template commit. An edited,
   uncommitted `.nit-version` rebuilt nit on the Mac that way, after the session that edited it had been refused the
   commit; `rebuild-nit.sh` says that commit is the opt-in, and today it is not. Until this is fixed, a watched file
   left edited counts as released. `nit update` lets such triggers wait (`skip_for_triggers`). The session's view, not
-  ruled on: for a watched file git tracks, go by what HEAD holds, so an uncommitted edit neither starts a trigger nor
-  holds one back; for one it does not track (the deployed plists `30-reload-launchagents` watches), by the disk as now.
+  ruled on, and the next thing to build here: for a watched file git tracks, go by what HEAD holds, so an uncommitted
+  edit neither starts a trigger nor holds one back; for one it does not track (the deployed plists
+  `30-reload-launchagents` watches), by the disk as now.
 - [ ] **`nit add --mine` takes another session's line that this session's command only quotes** (a search for
   it, or an edit script anchored on it; design doc § Staging only this session's lines, *Where the rule is
   wrong*). Wanted: a rule that tells a command that writes a line from one that only names it. Until then the
@@ -65,7 +63,9 @@ Wanted: `nit commit -- <dir>` takes the session's staged entries under that dire
   their first line committed for two days). And an edit that replaces a line commits the new line while the
   old one stays in the committed copy. To build: `--with` takes the whole hunk a matching line stands in,
   removed lines included (a replaced line as its pair, the `-` with its `+`; a list in dotfiles held each case twice
-  until the file was committed whole), or says how many lines of that hunk it left behind. **State it left:**
+  until the file was committed whole), or says how many lines of that hunk it left behind.
+  `~/.local/bin/stage-lines` (dotfiles, for any other repository) already pairs replaced lines this way: port its
+  `changes()`. **State it left:**
   `.claude/skills/zoom-out/SKILL.md` is committed with two old lines beside their replacements (the lines
   starting *live (\*"+3 more* and *Yours to decide: each with*); the copy on disk is right, and the rest of
   that file's uncommitted hunk holds another session's lines (the buckets *Built, not running* and
