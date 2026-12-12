@@ -1,0 +1,27 @@
+<!-- Managed by nit — edit templates/com.example.imessage-contacts-patch.plist instead -->
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.example.imessage-contacts-patch</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/python3</string>
+        <string>/Users/you/.local/bin/imessage-contacts-patch</string>
+    </array>
+    <key>WatchPaths</key>
+    <array>
+        <string>/Users/you/Library/Application Support/Claude/Claude Extensions/ant.dir.ant.anthropic.imessage/server/index.js</string>
+        <string>/Users/you/Library/Application Support/Claude/Claude Extensions</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>30</integer>
+    <key>StandardOutPath</key>
+    <string>/Users/you/Library/Logs/imessage-contacts-patch.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/you/Library/Logs/imessage-contacts-patch.log</string>
+</dict>
+</plist>

@@ -8,6 +8,7 @@
 //! file that is not text as "nothing there", so it was replaced unseen: `defaults
 //! write` turns a plist into Apple's binary form.
 
+use crate::settings::{self, Settings};
 use crate::syncbase;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -87,23 +88,110 @@ impl AtRisk {
         std::str::from_utf8(&self.target).is_ok()
     }
 
-    /// One line saying what the file is, before the diff.
+    /// What the file is, before the diff.
     pub(crate) fn headline(&self) -> String {
-        let binary = if self.is_text() {
-            ""
-        } else {
+        let note = if !self.is_text() {
             ", not plain text, so shown only in part"
+        } else if self.same_settings() {
+            ", with the same settings: only comments, order or layout differ"
+        } else {
+            ""
         };
         if self.never_written() {
             format!(
-                "{} exists and nit never wrote it; the template would replace it (+ lines are in the file now{binary}):",
+                "{} exists and nit never wrote it; the template would replace it (+ lines are in the file now{note}):",
                 self.rel
             )
         } else {
             format!(
-                "{} was edited since nit last wrote it; the template would replace these edits{binary}:",
+                "{} was edited since nit last wrote it; the template would replace these edits{note}:",
                 self.rel
             )
+        }
+    }
+
+    /// Whether the file holds the same settings as the template would write there, so that
+    /// only comments, order and layout differ. A file nit cannot parse never counts.
+    pub(crate) fn same_settings(&self) -> bool {
+        match (
+            self.settings(),
+            settings::read(&self.rel, self.render.as_bytes()),
+        ) {
+            (Some(now), Some(then)) => now == then,
+            _ => false,
+        }
+    }
+
+    /// The one line a deploy prints when it replaced such a file without stopping.
+    pub(crate) fn replaced_same_settings(&self) -> String {
+        format!(
+            "{0} held the same settings as the template, with other comments or layout: replaced, its old text is kept (`nit pick {0}`)",
+            self.rel
+        )
+    }
+
+    fn settings(&self) -> Option<Settings> {
+        settings::read(&self.rel, &self.target)
+    }
+
+    /// What nobody committed and the deploy would undo, in one line: the settings with
+    /// their value now and in the template, or, in a file without settings, the lines.
+    /// It is the last thing the stop prints, since sessions cut output to its end.
+    pub(crate) fn what_would_go(&self) -> String {
+        let items = self
+            .settings_that_would_go()
+            .unwrap_or_else(|| self.lines_that_would_go());
+        if items.is_empty() {
+            return "only comments, order or layout edited by hand".to_string();
+        }
+        let shown: Vec<String> = items.iter().take(4).map(|i| shorten(i, 90)).collect();
+        let more = items.len() - shown.len();
+        let more = if more > 0 {
+            format!(", and {more} more")
+        } else {
+            String::new()
+        };
+        format!("{}{}", shown.join(", "), more)
+    }
+
+    /// `None` when the file or the render has no settings to compare. Of an edited file
+    /// only the hand's own changes count: what the template changes is this commit's work.
+    fn settings_that_would_go(&self) -> Option<Vec<String>> {
+        let now = self.settings()?;
+        let then = settings::read(&self.rel, self.render.as_bytes())?;
+        let base = self
+            .base
+            .as_ref()
+            .and_then(|b| settings::read(&self.rel, b.as_bytes()));
+        let names: std::collections::BTreeSet<&String> = now.keys().chain(then.keys()).collect();
+        let value = |v: Option<&String>| v.map_or("gone".to_string(), |v| shorten(v, 40));
+        Some(
+            names
+                .into_iter()
+                .filter(|k| now.get(*k) != then.get(*k))
+                .filter(|k| base.as_ref().is_none_or(|b| now.get(*k) != b.get(*k)))
+                .map(|k| format!("{k} {} \u{2192} {}", value(now.get(k)), value(then.get(k))))
+                .collect(),
+        )
+    }
+
+    /// The lines someone wrote that would go, then the ones they removed that would return.
+    fn lines_that_would_go(&self) -> Vec<String> {
+        let diff = self.diff();
+        let lines = |sign: char| -> Vec<String> {
+            diff.lines()
+                .filter_map(|l| l.strip_prefix(sign))
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(|l| format!("`{}`", shorten(l, 70)))
+                .collect()
+        };
+        let go = lines('+').into_iter().map(|l| format!("{l} \u{2192} gone"));
+        let back = lines('-').into_iter().map(|l| format!("gone \u{2192} {l}"));
+        if self.never_written() {
+            go.collect()
+        } else {
+            go.chain(back).collect()
         }
     }
 
@@ -147,6 +235,14 @@ impl AtRisk {
     }
 }
 
+fn shorten(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let cut: String = text.chars().take(max - 1).collect();
+    format!("{cut}\u{2026}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,6 +277,51 @@ mod tests {
         let r = find(None, Some("mine\nboth\n"), "both\nnew\n").unwrap();
         assert!(r.never_written());
         assert_eq!(r.diff(), "+mine\n both\n-new\n");
+    }
+
+    fn toml(base: Option<&str>, target: &str, render: &str) -> AtRisk {
+        AtRisk::find(
+            "c.toml",
+            base.map(String::from),
+            Some(target.as_bytes().to_vec()),
+            render.to_string(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn same_settings_needs_both_sides_to_parse() {
+        assert!(toml(None, "a=1 # x\n", "a = 1\n").same_settings());
+        assert!(!toml(None, "a=2\n", "a = 1\n").same_settings());
+        assert!(
+            !toml(None, "a=\n", "a = 1\n").same_settings(),
+            "broken by hand"
+        );
+        assert!(
+            !toml(None, "a=1\n", "a = \n").same_settings(),
+            "broken template"
+        );
+        assert!(!find(None, Some("a=1 \n"), "a=1\n").unwrap().same_settings());
+    }
+
+    #[test]
+    fn what_would_go_is_what_the_hand_changed() {
+        let r = toml(Some("a=1\nb=1\nc=1\n"), "a=1\nb=2\n", "a=9\nb=1\nc=1\n");
+        assert_eq!(r.what_would_go(), "b 2 \u{2192} 1, c gone \u{2192} 1");
+        let r = toml(Some("a=1\n"), "# x\na=1\n", "a=2\n");
+        assert!(r.what_would_go().starts_with("only comments"));
+        let r = find(Some("x\ny\n"), Some("x\nz\n"), "new\n").unwrap();
+        assert_eq!(r.what_would_go(), "`z` \u{2192} gone, gone \u{2192} `y`");
+    }
+
+    #[test]
+    fn what_would_go_stays_one_short_line() {
+        let long: String = (0..30)
+            .map(|i| format!("k{i} = \"{}\"\n", "v".repeat(200)))
+            .collect();
+        let line = toml(None, &long, "a = 1\n").what_would_go();
+        assert!(line.contains("and 27 more"), "{line}");
+        assert!(!line.contains('\n') && line.chars().count() < 400, "{line}");
     }
 
     #[test]

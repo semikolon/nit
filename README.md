@@ -259,6 +259,14 @@ When you `nit commit` a template, nit compares the deployed file with what nit l
 - **Unchanged**, or already equal to the new render: nothing can be lost, so the commit deploys at once.
 - **Edited since nit wrote it**, or **a file nit never wrote**: nit shows what the template would replace, records that this session has seen it (an *ack*), and refuses. Run `nit commit` again to deploy; a copy of what it replaces is kept for `nit pick`. A file that is not text (a plist `defaults write` turned binary) counts the same way, and its exact bytes are kept.
 
+The last line nit prints then names what would change, with the value now and in the template, so output cut to its end still says it:
+
+```
+nit: commit stopped: the template would change ThrottleInterval 60 → 30 in Library/LaunchAgents/com.example.agent.plist. Run the same command again to let it; a copy is kept
+```
+
+**The same settings do not stop a commit.** When the deployed file is a plist, TOML or JSON file and holds the same keys and values as the render, only its comments, order or layout would go. Then the commit deploys, keeps the old text, and says so in one line. This is the usual case of an agent that writes a LaunchAgent by hand, sees it run, and then makes a template of it. A file nit cannot parse is compared as text. (`nit update` still leaves such a file alone: a comment someone added on that machine is an edit, and at night nobody reads the line.)
+
 An ack covers exactly the version that was shown: edit the deployed file again and it is shown again. Your own edits to the template source are never a reason to stop.
 
 ### One session's look does not count for another

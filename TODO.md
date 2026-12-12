@@ -8,18 +8,15 @@ their deploy and the fix for staging part of a file, with their full reasoning, 
 
 ---
 
-## The commit stop that guards nothing
+## The header in a rendered file
 
-- [ ] **A template whose render parses to the same plist or TOML as the file it would replace could deploy
-  without the stop** (awaiting Fredrik's word). The stop for a file nit never wrote fired twice since
-  2026-10-18, both times on a session's own hand-written LaunchAgent that parsed to the same plist as the
-  render; one session never saw the diff (`| tail -2`) and re-ran. It would compare parsed values
-  (`plist` crate, and the `toml` crate already here), keep the old text, and say so in one line. Not by "this
-  session wrote it": that passes exactly when the render differs from the file the session tested. Not by
-  ignoring whitespace or comments in general: whitespace means something in YAML and Python.
 - [ ] **The header nit writes into a target names `templates/<file name>`**, without its folders or `.tmpl`.
   Fixing it changes every rendered file, so the next deploy rewrites all of them and reloads every
   LaunchAgent whose trigger watches one: do it when that is wanted anyway.
+
+- [ ] **A `.plist.disabled` gets a `#` header**, which is not a comment in a plist, so `plutil` refuses the file
+  (*Unexpected character #*; four on the Mac). An agent enabled by renaming its file would not load. Wanted:
+  `warning_comment` looks at the name without `.disabled`; only those files change.
 
 ## Removing a folder takes three tries
 
@@ -30,9 +27,6 @@ Wanted: `nit commit -- <dir>` takes the session's staged entries under that dire
 
 ## Staging and commit
 
-- [ ] **Roll out `1a1cef6`** (a deploy replaces nothing unseen or unkept; built and tested, on no machine yet):
-  put its SHA in dotfiles' `.nit-version` and `nit commit` it, which rebuilds nit on the Mac at once and on
-  Darwin at its next nightly. Awaits Fredrik's yes.
 - [ ] **Shannon takes the nit pinned in dotfiles' `.nit-version`.** Shannon is not on the network; its copy is
   not staged: Darwin's nightly rebuild installs a new pin without the cross-stage
   (`~/.local/share/nit/prebuilt/` held up to `1b8ce4f` on 6 December). Before Shannon is plugged in, run

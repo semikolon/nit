@@ -1085,7 +1085,7 @@ const TARGET: &str = ".config/app/conf.toml";
 impl Sandbox {
     /// What deploys replaced in the target and kept, oldest first.
     fn kept(&self) -> String {
-        kept_in(&self.home)
+        kept_of(&self.home, TARGET)
     }
 
     fn target(&self) -> String {
@@ -1099,8 +1099,8 @@ impl Sandbox {
     }
 }
 
-fn kept_in(home: &Path) -> String {
-    let dir = home.join(".local/share/nit/replaced").join(TARGET);
+fn kept_of(home: &Path, target: &str) -> String {
+    let dir = home.join(".local/share/nit/replaced").join(target);
     let mut files: Vec<PathBuf> = fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -1383,6 +1383,121 @@ fn dismissing_prints_and_removes_every_kept_copy() {
             .status
             .success()
     );
+}
+
+// ---------------------------------------------------------------------------
+// The stop is for changed settings (2026-12-12). It had fired twice for a file nit never
+// wrote, both times on a LaunchAgent a session had written by hand and then made a
+// template of: the same plist in other words. One session cut the output to its last two
+// lines, saw no diff, and ran the commit again.
+//
+// The pair is real, from 2026-12-11; only the home path and the label's owner are changed.
+// ---------------------------------------------------------------------------
+
+const AGENT: &str = "Library/LaunchAgents/com.example.imessage-contacts-patch.plist";
+const BY_HAND: &str = include_str!("fixtures/agent_by_hand.plist");
+const RENDERED: &str = include_str!("fixtures/agent_rendered.plist");
+
+/// The agent on disk as `by_hand`, and the template that renders `RENDERED` staged.
+fn agent_then_its_template(sb: &Sandbox, by_hand: &str) {
+    sb.base_commit(&[("seed.txt", "s\n")]);
+    sb.write(AGENT, by_hand);
+    let (_header, body) = RENDERED.split_once('\n').unwrap();
+    let src = format!("dotfiles/templates/{AGENT}.tmpl");
+    sb.write(&src, body);
+    sb.ok_as("A", &["add", &src]);
+}
+
+fn last_line(out: &Output) -> String {
+    said(out).trim_end().lines().last().unwrap().to_string()
+}
+
+#[test]
+fn a_file_with_the_same_settings_goes_through_with_its_text_kept() {
+    let sb = Sandbox::new();
+    agent_then_its_template(&sb, BY_HAND);
+
+    let out = sb.nit_as("A", &["commit", "-m", "template it"]);
+
+    assert!(out.status.success(), "{}", said(&out));
+    let on_disk = fs::read_to_string(sb.home.join(AGENT)).unwrap();
+    assert!(on_disk.contains("Managed by nit"), "{on_disk}");
+    let about: Vec<String> = said(&out)
+        .lines()
+        .filter(|l| l.starts_with("nit:") && l.contains(AGENT))
+        .map(String::from)
+        .collect();
+    assert_eq!(about.len(), 1, "one line says so: {}", said(&out));
+    assert!(about[0].contains("same settings"), "{}", about[0]);
+    let kept = kept_of(&sb.home, AGENT);
+    assert!(
+        kept.contains("Permanent by design"),
+        "the comment too: {kept}"
+    );
+}
+
+#[test]
+fn one_different_setting_stops_and_the_last_line_names_it() {
+    let sb = Sandbox::new();
+    let by_hand = BY_HAND.replace("<integer>30</integer>", "<integer>60</integer>");
+    assert_ne!(by_hand, BY_HAND);
+    agent_then_its_template(&sb, &by_hand);
+
+    let out = sb.nit_as("A", &["commit", "-m", "template it"]);
+
+    assert!(!out.status.success(), "{}", said(&out));
+    let last = last_line(&out);
+    assert!(last.contains("ThrottleInterval 60 \u{2192} 30"), "{last}");
+    assert!(!last.contains("RunAtLoad"), "only what differs: {last}");
+    assert_eq!(fs::read_to_string(sb.home.join(AGENT)).unwrap(), by_hand);
+    assert!(sb.nit_as("A", &["commit", "-m", "again"]).status.success());
+}
+
+#[test]
+fn the_last_line_names_the_hand_edit_not_the_templates_own_change() {
+    let sb = Sandbox::new();
+    sb.base_commit(&[("seed.txt", "s\n")]);
+    let first = sb.commit_template_once("A", "a = 1\nc = 3\n", SRC, "first");
+    assert!(first.status.success(), "{}", said(&first));
+    sb.write(TARGET, "# by hand\na = 1\nc = 4\nd = 5\n");
+
+    let out = sb.commit_template_once("A", "a = 2\nc = 3\n", SRC, "second");
+
+    assert!(!out.status.success(), "{}", said(&out));
+    let last = last_line(&out);
+    assert!(last.contains("c 4 \u{2192} 3"), "{last}");
+    assert!(last.contains("d 5 \u{2192} gone"), "{last}");
+    assert!(!last.contains("a 1"), "{last}");
+}
+
+#[test]
+fn a_hand_edit_of_comments_alone_does_not_stop_a_template_that_says_the_same() {
+    let sb = Sandbox::new();
+    sb.base_commit(&[("seed.txt", "s\n")]);
+    let first = sb.commit_template_once("A", "a = 1\n", SRC, "first");
+    assert!(first.status.success(), "{}", said(&first));
+    sb.write(TARGET, "# why it is one\na=1\n");
+
+    let out = sb.commit_template_once("A", "# one\na = 1\n", SRC, "a comment");
+
+    assert!(out.status.success(), "{}", said(&out));
+    assert!(sb.kept().contains("why it is one"));
+}
+
+#[test]
+fn in_a_file_without_settings_the_last_line_names_the_lines_that_would_go() {
+    let sb = Sandbox::new();
+    sb.base_commit(&[("seed.txt", "s\n")]);
+    sb.write(".zshenv", "export MINE=1\nexport BOTH=1\n");
+    sb.write("dotfiles/templates/.zshenv.tmpl", "export BOTH=1\n");
+    sb.ok_as("A", &["add", "dotfiles/templates/.zshenv.tmpl"]);
+
+    let out = sb.nit_as("A", &["commit", "-m", "template it"]);
+
+    assert!(!out.status.success(), "{}", said(&out));
+    let last = last_line(&out);
+    assert!(last.contains("export MINE=1"), "{last}");
+    assert!(!last.contains("BOTH"), "{last}");
 }
 
 // ---------------------------------------------------------------------------

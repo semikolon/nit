@@ -16,6 +16,7 @@ mod permissions;
 mod pick;
 mod pull_gate;
 mod session;
+mod settings;
 mod sync_status;
 mod syncbase;
 mod template;
@@ -802,6 +803,9 @@ fn cmd_add_mine(
 /// replace. Prints no diff and records no look: the commit shows it.
 fn name_what_is_at_risk(mapping: &template::TemplateMapping, config: &NitConfig) {
     if let Ok(Some(risk)) = at_risk_now(mapping, config) {
+        if risk.same_settings() {
+            return; // the commit does not stop for it
+        }
         let what = if risk.never_written() {
             "nit never wrote it"
         } else {
@@ -899,6 +903,7 @@ fn cmd_apply(
         syncbase::write_sync_base(&rel, &rendered_with_comment);
         syncbase::clear_drift(&rel);
         match risk {
+            Some(r) if r.same_settings() => eprintln!("nit: {}", r.replaced_same_settings()),
             // Asked for by name, so its trigger runs; what it held is kept.
             Some(r) if r.never_written() => eprintln!(
                 "nit: \u{26a0} {} held a file nit never wrote; replaced, what it held is kept (`nit pick {}`)",
@@ -1612,35 +1617,37 @@ fn cmd_commit(
     // state is load-bearing since cross-session reuse was removed).
     syncbase::prune_dead_acks();
 
-    let mut blocked = false;
-    let mut block_reasons: Vec<String> = Vec::new();
+    let mut stopped: Vec<String> = Vec::new();
 
     for mapping in &scoped_templates {
-        let rel = target_rel_path(&mapping.target);
         let Some(risk) = at_risk_now(mapping, config)? else {
             continue;
         };
-        if risk.seen_by(&my_acks) {
-            continue; // this session has seen exactly this version
+        // Other comments or layout, the same settings: the deploy says so in one line and
+        // keeps the old text. A stop here taught sessions to run the commit again unread.
+        if risk.same_settings() || risk.seen_by(&my_acks) {
+            continue;
         }
         eprintln!("nit: {}", risk.headline());
         for line in risk.diff().lines() {
             eprintln!("    {}", line);
         }
         risk.record_seen();
-        blocked = true;
-        block_reasons.push(format!(
-            "{}: shown above — re-run nit commit to deploy the template over it (what it replaces is kept as a diff for `nit pick`)",
-            rel
+        stopped.push(format!(
+            "{} in {}",
+            risk.what_would_go(),
+            target_rel_path(&mapping.target)
         ));
     }
 
-    if blocked {
-        eprintln!("nit: BLOCKED — resolve before committing:");
-        for reason in &block_reasons {
-            eprintln!("  {}", reason);
-        }
-        return Err("commit blocked by ack validation".into());
+    // One line, the last one printed: a session that cuts the output to its end still
+    // reads what it is about to replace.
+    if !stopped.is_empty() {
+        return Err(format!(
+            "commit stopped: the template would change {}. Run the same command again to let it; a copy is kept",
+            stopped.join("; ")
+        )
+        .into());
     }
 
     // The commit: HEAD as it is now plus exactly this session's staged
@@ -1712,6 +1719,9 @@ fn cmd_commit(
             Some(r) => r.keep().map(|()| risk),
             None => Ok(None),
         }) {
+            Ok(Some(risk)) if risk.same_settings() => {
+                eprintln!("nit: {}", risk.replaced_same_settings());
+            }
             Ok(Some(risk)) if risk.never_written() => eprintln!(
                 "nit: {} held content nit never wrote — kept (`nit pick {}`)",
                 rel, rel
@@ -2193,11 +2203,17 @@ fn cmd_update(safe: bool, config: &NitConfig) -> Result<(), Box<dyn std::error::
 
         if let Some(risk) = risk {
             // nit update special behavior: it runs unattended, so nobody sees what it
-            // would replace. The file stays, and `nit status` says it was skipped.
+            // would replace. The file stays, and `nit status` says it was skipped. That
+            // holds for the same settings too: a comment added here is still an edit.
             risk.note_skipped();
             drifted_rels.push(rel.clone());
             skipped_count += 1;
-            if risk.never_written() {
+            if risk.same_settings() {
+                eprintln!(
+                    "nit: \u{26a0} Skipped {} — it holds the same settings as the template, with other comments or layout; `nit apply {}` puts the template in its place and keeps a copy",
+                    rel, rel
+                );
+            } else if risk.never_written() {
                 eprintln!(
                     "nit: \u{26a0} Skipped {} — a file nit never wrote is there. `nit pick {}` shows it; `nit apply {}` puts the template in its place and keeps a copy",
                     rel, rel, rel

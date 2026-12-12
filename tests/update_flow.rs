@@ -461,6 +461,21 @@ fn a_hand_edit_a_commit_replaced_is_still_kept_after_the_nightly() {
 }
 
 #[test]
+fn the_nightly_leaves_even_a_file_with_the_same_settings() {
+    // The commit lets this one through, with a session there to read the line about it.
+    // At night nobody is, and what would go is a comment someone wrote on this machine.
+    let f = Fleet::new();
+    f.write(CONF, "# the router needs this\na=1\n");
+    f.other_pushes(TMPL, "a = 1\n");
+
+    let out = f.update();
+
+    assert!(out.status.success(), "{}", said(&out));
+    assert_eq!(f.read(CONF), "# the router needs this\na=1\n");
+    assert!(said(&out).contains("same settings"), "{}", said(&out));
+}
+
+#[test]
 fn a_file_nit_never_wrote_that_equals_the_template_is_taken_over() {
     let f = Fleet::new();
     f.write(
