@@ -31,6 +31,11 @@ Wanted: `nit commit -- <dir>` takes the session's staged entries under that dire
   on Darwin. Its SHA is written in dotfiles' `.nit-version` on the Mac but not committed: a session's permission
   check refused the commit. Once it is committed and pushed, Darwin rebuilds at its next nightly; then check
   `nit --version` there and delete this item.
+- [ ] **nit crashes when its output is cut by `head`.** Printing to a closed pipe panics (*failed printing to stdout:
+  Broken pipe*; seen 2026-12-12 with `nit pick … | head -5` and `nit list | rg …`). Sessions cut output all the time, and
+  `nit commit 2>&1 | head` would stop wherever it stood, possibly between the git commit and the deploy or before
+  the triggers (not tested). Wanted: a failed print is ignored and the work goes on, with a test that closes the pipe
+  during a commit that deploys.
 - [ ] **A commit runs triggers on another session's uncommitted edit.** `nit commit` hashes every trigger's watched
   files as they are on disk, so an edit nobody committed runs its trigger at the next session's template commit.
   Met 2026-12-12: an uncommitted `.nit-version` rebuilt nit on the Mac when an unrelated session committed.
