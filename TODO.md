@@ -27,9 +27,15 @@ Wanted: `nit commit -- <dir>` takes the session's staged entries under that dire
 
 ## Staging and commit
 
-- [ ] **Roll out `a847882`** (Fredrik's yes 2026-12-12; a session's permission check refused the commit). Its SHA
-  is written in dotfiles' `.nit-version` on the Mac, not committed. Committing that file with nit rebuilds nit on
-  the Mac at once and on Darwin at its next nightly; then check `nit --version` on both and delete this item.
+- [ ] **Darwin takes `a847882`** (Fredrik's yes 2026-12-12). The Mac runs it since that night; Shannon's copy is staged
+  on Darwin. Its SHA is written in dotfiles' `.nit-version` on the Mac but not committed: a session's permission
+  check refused the commit. Once it is committed and pushed, Darwin rebuilds at its next nightly; then check
+  `nit --version` there and delete this item.
+- [ ] **A commit runs triggers on another session's uncommitted edit.** `nit commit` hashes every trigger's watched
+  files as they are on disk, so an edit nobody committed runs its trigger at the next session's template commit.
+  Met 2026-12-12: an uncommitted `.nit-version` rebuilt nit on the Mac when an unrelated session committed.
+  `nit update` already lets such triggers wait (`skip_for_triggers`). Wanted: the commit does the same for watched
+  files that differ from HEAD after it.
 - [ ] **Shannon takes the nit pinned in dotfiles' `.nit-version`.** Shannon is not on the network; its copy is
   not staged: Darwin's nightly rebuild installs a new pin without the cross-stage
   (`~/.local/share/nit/prebuilt/` held up to `1b8ce4f` on 6 December). Before Shannon is plugged in, run
