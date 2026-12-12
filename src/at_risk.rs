@@ -211,8 +211,12 @@ impl AtRisk {
     }
 
     /// Record that this session has seen this version. Only a caller that has just
-    /// printed `diff()` calls this: nothing else counts as a look.
+    /// printed `diff()` calls this: nothing else counts as a look. Nor does a diff whose
+    /// reader had already gone (`nit commit … | head -3`).
     pub(crate) fn record_seen(&self) {
+        if crate::output::was_cut() {
+            return;
+        }
         syncbase::write_ack(
             &self.rel,
             &syncbase::hash_bytes(&self.target),

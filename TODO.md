@@ -27,16 +27,12 @@ Wanted: `nit commit -- <dir>` takes the session's staged entries under that dire
 
 ## Staging and commit
 
-- [ ] **nit crashes when its output is cut by `head`.** Printing to a closed pipe panics (*failed printing to stdout:
-  Broken pipe*; seen 2026-12-12 with `nit pick … | head -5` and `nit list | rg …`). Sessions cut output all the time, and
-  `nit commit 2>&1 | head` would stop wherever it stood, possibly between the git commit and the deploy or before
-  the triggers (not tested). Wanted: a failed print is ignored and the work goes on, with a test that closes the pipe
-  during a commit that deploys.
 - [ ] **A commit runs triggers on another session's uncommitted edit.** `nit commit` hashes every trigger's watched
   files as they are on disk, so an edit nobody committed runs its trigger at the next session's template commit.
   Met 2026-12-12: an uncommitted `.nit-version` rebuilt nit on the Mac when an unrelated session committed.
-  `nit update` already lets such triggers wait (`skip_for_triggers`). Wanted: the commit does the same for watched
-  files that differ from HEAD after it.
+  `nit update` already lets such triggers wait (`skip_for_triggers`). Doing the same in the commit has a cost: one
+  trigger watches every LaunchAgent template, so another session's half-done agent would hold back the reload of
+  the one just committed. Open: wait only when no watched file is in this commit, or hash what HEAD holds.
 - [ ] **Shannon takes the nit pinned in dotfiles' `.nit-version`.** The Mac and Darwin run `a847882` (checked 2026-12-12)
   and Shannon's copy of it is staged on Darwin, so Shannon's `rebuild-nit` fetches it once it is on the network: check
   with `ssh shannon nit --version`. A new pin before then needs its own copy: Darwin's nightly rebuild installs a pin

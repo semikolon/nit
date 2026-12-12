@@ -387,10 +387,11 @@ impl Session {
         self.rebuild(strategy, &mut meta)?;
         let index = self.index_path();
         let before = index_entries(strategy, &index, None)?;
-        let status = crate::git::git_command(strategy)
-            .env("GIT_INDEX_FILE", &index)
-            .args(args)
-            .status()?;
+        let status = crate::output::run_step(
+            crate::git::git_command(strategy)
+                .env("GIT_INDEX_FILE", &index)
+                .args(args),
+        )?;
         let after = index_entries(strategy, &index, None).unwrap_or_else(|_| before.clone());
         let mut touched: Vec<String> = before
             .keys()
@@ -615,10 +616,11 @@ impl Session {
         seed(strategy, &temp)?;
         copy_entries(strategy, &temp, &scope, &mine)?;
         let refs: Vec<&str> = commit_args.iter().map(String::as_str).collect();
-        let status = crate::git::git_command(strategy)
-            .env("GIT_INDEX_FILE", &temp)
-            .args(&refs)
-            .status();
+        let status = crate::output::run_step(
+            crate::git::git_command(strategy)
+                .env("GIT_INDEX_FILE", &temp)
+                .args(&refs),
+        );
         let _ = std::fs::remove_file(&temp);
         let status = status?;
         if !status.success() {

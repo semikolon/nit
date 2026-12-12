@@ -55,9 +55,10 @@ pub(crate) fn git_command(strategy: &GitStrategy) -> Command {
     cmd
 }
 
-/// Execute a git command with proper flags for the given strategy
+/// Execute a git command with proper flags for the given strategy, as a step of nit's own
+/// work: it runs to its end even when nobody reads its output (`output::run_step`).
 pub fn exec_git_with(strategy: &GitStrategy, args: &[&str]) -> Result<ExitStatus, std::io::Error> {
-    git_command(strategy).args(args).status()
+    crate::output::run_step(git_command(strategy).args(args))
 }
 
 /// Run a git command and fail when git does.

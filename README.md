@@ -75,6 +75,7 @@ nit enforces this structurally:
 - **Merges and amends without raw git**: while a merge is under way `nit commit` concludes it from the shared index, where git keeps the merge (the session scope does not apply there, and nit says so). `nit commit --amend` folds this session's staged paths into the last commit, or rewords it, and is refused when the last commit is another session's or already on the remote.
 - **No auto-merge**: drift is saved for conscious review, never silently incorporated. You decide what's junk and what's valuable.
 - **No interactive prompts**: all output to stderr. No TTY input, ever. Agents and humans use the same interface.
+- **Cut output changes nothing nit does**: `nit commit … | head -5` closes the pipe while nit is working. The commit, its deploy and its triggers still run to the end. Only a diff that could not be printed does not count as seen.
 - **Smart `nit add`**: detects template targets and redirects to staging the source — agents don't need to know which files are templates.
 
 ## Commands

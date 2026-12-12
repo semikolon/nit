@@ -4,6 +4,10 @@
 //! selective tera templates (~10 files) + age encryption (4 files)
 //! + hash triggers (19 scripts).
 
+// First, so that every module below prints through it.
+#[macro_use]
+mod output;
+
 mod at_risk;
 mod bootstrap;
 mod config;

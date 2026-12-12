@@ -1502,6 +1502,69 @@ fn in_a_file_without_settings_the_last_line_names_the_lines_that_would_go() {
 }
 
 // ---------------------------------------------------------------------------
+// Output nobody reads to the end (2026-12-12). `nit … | head` closes the pipe while nit
+// is still working. Rust's `println!` panics on that, and git is ended by it, so a commit
+// could be made and reported as refused, with its templates never deployed.
+// ---------------------------------------------------------------------------
+
+/// `nit` with its output going to a pipe whose reader has already gone.
+fn nit_unread(sb: &Sandbox, session: &str, args: &[&str]) -> bool {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    sb.base(env!("CARGO_BIN_EXE_nit"))
+        .env("NIT_SESSION_ANCHOR", session)
+        .env("NIT_SESSION_STARTED", "t0")
+        .args(args)
+        .stdout(writer.try_clone().unwrap())
+        .stderr(writer)
+        .status()
+        .unwrap()
+        .success()
+}
+
+#[test]
+fn a_commit_whose_output_is_cut_still_deploys_and_runs_its_triggers() {
+    let sb = Sandbox::new();
+    sb.base_commit(&[("seed.txt", "s\n")]);
+    sb.write(
+        "dotfiles/triggers.toml",
+        &format!(
+            "[[trigger]]\nname = \"mark\"\nscript = \"scripts/mark.sh\"\nwatch = [\"{SRC}\"]\n"
+        ),
+    );
+    sb.write("dotfiles/scripts/mark.sh", "touch \"$HOME/trigger-ran\"\n");
+    sb.write(SRC, "a = 1\n");
+    assert!(nit_unread(&sb, "A", &["add", SRC]), "add");
+    assert_eq!(
+        sb.ok_as("A", &["diff", "--cached", "--name-only"]).trim(),
+        SRC
+    );
+
+    assert!(nit_unread(&sb, "A", &["commit", "-m", "unread"]), "commit");
+
+    assert_eq!(sb.subject(), "unread");
+    assert!(sb.target().contains("a = 1"), "deployed: {:?}", sb.target());
+    assert!(sb.home.join("trigger-ran").exists(), "its trigger ran");
+    assert_eq!(sb.ok_as("A", &["diff", "--cached", "--name-only"]), "");
+}
+
+#[test]
+fn a_diff_printed_to_nobody_does_not_count_as_seen() {
+    let sb = Sandbox::new();
+    deployed_then_hand_edited(&sb, "b = 9\n");
+    sb.write(SRC, "a = 2\n");
+    sb.ok_as("A", &["add", SRC]);
+
+    assert!(!nit_unread(&sb, "A", &["commit", "-m", "second"]));
+    assert!(nit_unread(&sb, "A", &["pick"]), "pick itself ends well");
+
+    let shown = sb.nit_as("A", &["commit", "-m", "second"]);
+    assert!(!shown.status.success(), "still unseen: {}", said(&shown));
+    assert!(said(&shown).contains("b = 9"));
+    assert!(sb.nit_as("A", &["commit", "-m", "second"]).status.success());
+}
+
+// ---------------------------------------------------------------------------
 // `nit add --mine`: only this session's lines of a file other sessions also edit
 // (2026-12-01, src/mine.rs).
 //
