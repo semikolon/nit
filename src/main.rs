@@ -1391,7 +1391,7 @@ fn run_git_commit(
 
 /// Is a merge under way (a `nit update` or pull that stopped on a conflict)?
 fn merge_in_progress(strategy: &config::GitStrategy) -> bool {
-    git::git_output_with(strategy, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_ok()
+    git::git_dir_for(strategy).join("MERGE_HEAD").is_file()
 }
 
 /// Is the last commit already on the branch's remote? Read from the local
@@ -1592,8 +1592,14 @@ fn cmd_commit(
     };
 
     // Templates whose source this commit carries: acked before, deployed after.
-    let mappings = template::discover_templates(config);
+    // Fast path: template sources always end in `.tmpl`, so plain-file commits skip
+    // walking the templates tree and reading/pruning acks altogether.
     let home = dirs::home_dir().expect("cannot determine home directory");
+    let mappings = if scope.iter().any(|p| p.ends_with(".tmpl")) {
+        template::discover_templates(config)
+    } else {
+        Vec::new()
+    };
     let scoped_templates: Vec<&template::TemplateMapping> = mappings
         .iter()
         .filter(|m| {
@@ -1615,33 +1621,34 @@ fn cmd_commit(
     //    session's own source edits are not a reason to stop, and a review counts
     //    for exactly the version of the file it showed. Reviews stay per session
     //    anchor: one session's look never counts for another (decision 2026-04-21).
-    let my_acks = syncbase::read_acks_current();
-
-    // Prune dead-anchor ack/staged files (pure housekeeping; only own-anchor
-    // state is load-bearing since cross-session reuse was removed).
-    syncbase::prune_dead_acks();
-
     let mut stopped: Vec<String> = Vec::new();
+    if !scoped_templates.is_empty() {
+        let my_acks = syncbase::read_acks_current();
 
-    for mapping in &scoped_templates {
-        let Some(risk) = at_risk_now(mapping, config)? else {
-            continue;
-        };
-        // Other comments or layout, the same settings: the deploy says so in one line and
-        // keeps the old text. A stop here taught sessions to run the commit again unread.
-        if risk.same_settings() || risk.seen_by(&my_acks) {
-            continue;
+        // Prune dead-anchor ack/staged files (pure housekeeping; only own-anchor
+        // state is load-bearing since cross-session reuse was removed).
+        syncbase::prune_dead_acks();
+
+        for mapping in &scoped_templates {
+            let Some(risk) = at_risk_now(mapping, config)? else {
+                continue;
+            };
+            // Other comments or layout, the same settings: the deploy says so in one line and
+            // keeps the old text. A stop here taught sessions to run the commit again unread.
+            if risk.same_settings() || risk.seen_by(&my_acks) {
+                continue;
+            }
+            eprintln!("nit: {}", risk.headline());
+            for line in risk.diff().lines() {
+                eprintln!("    {}", line);
+            }
+            risk.record_seen();
+            stopped.push(format!(
+                "{} in {}",
+                risk.what_would_go(),
+                target_rel_path(&mapping.target)
+            ));
         }
-        eprintln!("nit: {}", risk.headline());
-        for line in risk.diff().lines() {
-            eprintln!("    {}", line);
-        }
-        risk.record_seen();
-        stopped.push(format!(
-            "{} in {}",
-            risk.what_would_go(),
-            target_rel_path(&mapping.target)
-        ));
     }
 
     // One line, the last one printed: a session that cuts the output to its end still
@@ -1657,8 +1664,10 @@ fn cmd_commit(
     // The commit: HEAD as it is now plus exactly this session's staged
     // entries, built in a temporary index. No pathspec, so the work tree can
     // never override what was staged, and nothing is deployed before git has
-    // accepted the commit.
-    let mut commit_args: Vec<String> = vec!["commit".to_string()];
+    // accepted the commit. `--no-status` avoids scanning/re-hashing all
+    // tracked work-tree files in $HOME when git prints nothing from status
+    // anyway (non-interactive `-m` / `--no-edit` commit).
+    let mut commit_args: Vec<String> = vec!["commit".to_string(), "--no-status".to_string()];
     if amend {
         commit_args.push("--amend".to_string());
     }

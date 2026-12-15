@@ -171,6 +171,7 @@ impl Session {
     pub fn rebuild(&self, strategy: &GitStrategy, meta: &mut Meta) -> Res<()> {
         let _ = std::fs::create_dir_all(Self::dir());
         let index = self.index_path();
+        let cur_head = head(strategy);
         if index.exists()
             && let Some(built) = meta.built_from.clone()
         {
@@ -186,16 +187,30 @@ impl Session {
                     &built,
                 ],
             )?;
-            let extra: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            let diff_paths: Vec<String> = String::from_utf8_lossy(&out.stdout)
                 .split('\0')
-                .filter(|p| !p.is_empty() && !meta.staged.contains_key(*p))
+                .filter(|p| !p.is_empty())
                 .map(String::from)
                 .collect();
+            let extra: Vec<String> = diff_paths
+                .iter()
+                .filter(|p| !meta.staged.contains_key(*p))
+                .cloned()
+                .collect();
+            // Fast path: index was already built from current HEAD, has no raw-git
+            // additions or unstagings, and no `--mine` selections to restage.
+            if cur_head.as_deref() == Some(built.as_str())
+                && extra.is_empty()
+                && meta.selections.is_empty()
+                && meta.staged.keys().all(|k| diff_paths.iter().any(|d| d == k))
+            {
+                return Ok(());
+            }
             // An entry equal to HEAD as it is now is not staging, whatever it
             // was built on: there is nothing in it to commit.
-            let extra = match head(strategy) {
+            let extra = match cur_head.as_deref() {
                 Some(h) if !extra.is_empty() => {
-                    let now = entries_at(strategy, &h, &extra)?;
+                    let now = entries_at(strategy, h, &extra)?;
                     let held = index_entries(strategy, &index, Some(&extra))?;
                     extra
                         .into_iter()
@@ -220,7 +235,7 @@ impl Session {
             copy_entries(strategy, &next, &paths, &mine)?;
         }
         std::fs::rename(&next, &index)?;
-        meta.built_from = head(strategy);
+        meta.built_from = cur_head;
         self.restage_selections(strategy, meta)?;
         // The record goes to disk in the same step as the index it describes.
         // A commit that was refused after this rebuild used to leave the record
@@ -612,16 +627,33 @@ impl Session {
         }
 
         // The commit's index: HEAD plus exactly the scope's entries.
-        let temp = Self::dir().join(format!("{}.commit-index", self.id));
-        seed(strategy, &temp)?;
-        copy_entries(strategy, &temp, &scope, &mine)?;
+        // Fast path: when committing the session's entire staging (not partial,
+        // not amend), `self.index_path()` is already HEAD + scope (just verified
+        // by `rebuild()` above), so commit directly from it without re-seeding a
+        // duplicate temporary index.
+        let full_scope = !amend
+            && scope.len() == meta.staged.len()
+            && scope.iter().all(|p| meta.staged.contains_key(p))
+            && self.index_path().is_file();
         let refs: Vec<&str> = commit_args.iter().map(String::as_str).collect();
-        let status = crate::output::run_step(
-            crate::git::git_command(strategy)
-                .env("GIT_INDEX_FILE", &temp)
-                .args(&refs),
-        );
-        let _ = std::fs::remove_file(&temp);
+        let status = if full_scope {
+            crate::output::run_step(
+                crate::git::git_command(strategy)
+                    .env("GIT_INDEX_FILE", self.index_path())
+                    .args(&refs),
+            )
+        } else {
+            let temp = Self::dir().join(format!("{}.commit-index", self.id));
+            seed(strategy, &temp)?;
+            copy_entries(strategy, &temp, &scope, &mine)?;
+            let st = crate::output::run_step(
+                crate::git::git_command(strategy)
+                    .env("GIT_INDEX_FILE", &temp)
+                    .args(&refs),
+            );
+            let _ = std::fs::remove_file(&temp);
+            st
+        };
         let status = status?;
         if !status.success() {
             return Err(format!(
@@ -875,6 +907,20 @@ fn run_in(strategy: &GitStrategy, index: Option<&Path>, args: &[&str]) -> std::i
 }
 
 pub fn head(strategy: &GitStrategy) -> Option<String> {
+    let git_dir = crate::git::git_dir_for(strategy);
+    if let Ok(raw) = std::fs::read_to_string(git_dir.join("HEAD")) {
+        let s = raw.trim();
+        if let Some(ref_path) = s.strip_prefix("ref: ") {
+            if let Ok(sha) = std::fs::read_to_string(git_dir.join(ref_path.trim())) {
+                let sha = sha.trim();
+                if sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Some(sha.to_string());
+                }
+            }
+        } else if s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(s.to_string());
+        }
+    }
     rev(strategy, "HEAD")
 }
 
@@ -887,14 +933,38 @@ fn rev(strategy: &GitStrategy, spec: &str) -> Option<String> {
 }
 
 /// A fresh index holding HEAD (empty when there is no commit yet).
+///
+/// Fast path: when the shared index exists and matches HEAD verbatim
+/// (`diff-index --cached --quiet HEAD`), copying it preserves git's stat cache
+/// across tracked work-tree files (avoiding cold-stat re-hashing and `read-tree`).
+/// Any dirty or unmerged shared index falls back cleanly to `git read-tree HEAD`.
 fn seed(strategy: &GitStrategy, index: &Path) -> Res<()> {
     let _ = std::fs::remove_file(index);
-    let args: &[&str] = if head(strategy).is_some() {
-        &["read-tree", "HEAD"]
-    } else {
-        &["read-tree", "--empty"]
-    };
-    let out = run_in(strategy, Some(index), args)?;
+    if head(strategy).is_none() {
+        let out = run_in(strategy, Some(index), &["read-tree", "--empty"])?;
+        if !out.status.success() {
+            return Err(format!(
+                "git read-tree failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            )
+            .into());
+        }
+        return Ok(());
+    }
+    let shared = crate::git::git_dir_for(strategy).join("index");
+    if shared.is_file() && std::fs::copy(&shared, index).is_ok() {
+        if run_in(
+            strategy,
+            Some(index),
+            &["diff-index", "--cached", "--quiet", "HEAD"],
+        )
+        .is_ok_and(|o| o.status.success())
+        {
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(index);
+    }
+    let out = run_in(strategy, Some(index), &["read-tree", "HEAD"])?;
     if !out.status.success() {
         return Err(format!(
             "git read-tree failed: {}",
