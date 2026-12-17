@@ -27,11 +27,11 @@ Wanted: `nit commit -- <dir>` takes the session's staged entries under that dire
 
 ## Staging and commit
 
-- [ ] **Shannon takes the nit pinned in dotfiles' `.nit-version`.** The Mac and Darwin run `11addae` (checked 2026-12-13)
-  and Shannon's copy is staged on Darwin, so its `rebuild-nit` fetches it once it is on the network (waits for Fredrik
-  to plug it in): check with `ssh shannon nit --version`. Darwin's 03:00 run builds that copy for each new pin since
-  its script finds `cross`; the first pin after this shows whether it does: `ssh darwin ls ~/.local/share/nit/prebuilt`.
-  By hand: `~/dotfiles/scripts/stage-nit-prebuilt.sh <the pinned SHA>`.
+- [ ] **Shannon takes the nit pinned in dotfiles' `.nit-version` (`4041299`).** The Mac runs it (checked 2026-12-17);
+  Darwin installs it at its 03:00 run, which also builds Shannon's copy with `cross`, the first pin to show whether it
+  does: `ssh darwin ls ~/.local/share/nit/prebuilt`. By hand: `~/dotfiles/scripts/stage-nit-prebuilt.sh <the pinned SHA>`.
+  Shannon's `rebuild-nit` fetches it once it is on the network (waits for Fredrik to plug it in): check with
+  `ssh shannon nit --version`.
 - [ ] **A commit runs triggers on another session's uncommitted edit.** `nit commit` hashes every trigger's watched
   files as they are on disk, so an edit nobody committed goes live at anyone's next template commit. An edited,
   uncommitted `.nit-version` rebuilt nit on the Mac that way, after the session that edited it had been refused the
