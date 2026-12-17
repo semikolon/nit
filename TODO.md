@@ -70,6 +70,12 @@ Wanted: `nit commit -- <dir>` takes the session's staged entries under that dire
   starting *live (\*"+3 more* and *Yours to decide: each with*); the copy on disk is right, and the rest of
   that file's uncommitted hunk holds another session's lines (the buckets *Built, not running* and
   *Running, not yet seen working*).
+- [ ] **`nit add --mine` misses lines a session wrote through a script.** An edit made by a Python heredoc in Bash
+  (`python3 - <<'EOF' … s.replace(a, b)`) holds the new lines only inside the script's text, so `--mine` takes them for
+  another session's and leaves them unstaged; twice on 2026-12-17 a commit went out without one of its own lines
+  (`audio_player.py`'s `pcm,` return, three `_perf_counter()` calls), found only by `nit diff` afterwards. Next: count a
+  changed line as this session's when its stripped text occurs in a Bash command this session ran. Until then a
+  session that edits by script stages with `--with`, and runs `nit diff -- <its files>` after the commit.
 
 ## Drift steward
 
