@@ -202,7 +202,10 @@ impl Session {
             if cur_head.as_deref() == Some(built.as_str())
                 && extra.is_empty()
                 && meta.selections.is_empty()
-                && meta.staged.keys().all(|k| diff_paths.iter().any(|d| d == k))
+                && meta
+                    .staged
+                    .keys()
+                    .all(|k| diff_paths.iter().any(|d| d == k))
             {
                 return Ok(());
             }

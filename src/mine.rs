@@ -32,7 +32,7 @@
 //! are staged again on the new version instead of the commit being refused.
 
 use serde::{Deserialize, Serialize};
-use similar::{DiffTag, TextDiff};
+use similar::{ChangeTag, DiffTag, TextDiff};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -54,6 +54,12 @@ pub struct Selection {
     pub added: Vec<String>,
     #[serde(default)]
     pub removed: Vec<String>,
+    /// Lines taken only because they stood beside the session's own (see
+    /// `Evidence::added_again`); they are found again on the same condition.
+    #[serde(default)]
+    pub added_again: Vec<String>,
+    #[serde(default)]
+    pub removed_again: Vec<String>,
 }
 
 /// What a session's tool calls say about one file.
@@ -63,6 +69,13 @@ pub struct Evidence {
     pub added: HashSet<String>,
     /// Lines an editing tool call took out of it.
     pub removed: HashSet<String>,
+    /// Lines an editing tool call wrote although its old text held the same
+    /// text already: the body of a second, similar branch. Such a text does not
+    /// say alone whose the line is, so it counts only in a stretch of change
+    /// that holds a line which does (`take_again`).
+    pub added_again: HashSet<String>,
+    /// The same for lines a call took out while its new text still holds them.
+    pub removed_again: HashSet<String>,
     /// The first and last line of an edit's new text, which may be a piece of a
     /// line: a changed line holding one is the session's.
     pub added_parts: Vec<String>,
@@ -82,6 +95,8 @@ impl Evidence {
     pub fn is_empty(&self) -> bool {
         self.added.is_empty()
             && self.removed.is_empty()
+            && self.added_again.is_empty()
+            && self.removed_again.is_empty()
             && self.commands.is_empty()
             && self.with.is_empty()
     }
@@ -280,6 +295,18 @@ fn in_commands(line: &str, beside: &[String], commands: &[String]) -> bool {
 }
 
 impl Judge<'_> {
+    /// Did the session write (or take out) a line with this text while the same
+    /// text stood elsewhere in that edit?
+    fn again(&self, line: &str, adding: bool) -> bool {
+        let k = key(line);
+        match (self, adding) {
+            (Judge::Exact(sel), true) => sel.added_again.iter().any(|a| a == k),
+            (Judge::Exact(sel), false) => sel.removed_again.iter().any(|a| a == k),
+            (Judge::Evidence(ev), true) => ev.added_again.contains(k),
+            (Judge::Evidence(ev), false) => ev.removed_again.contains(k),
+        }
+    }
+
     /// Is this added line the session's? `None` for a line too short to say.
     fn added(&self, line: &str, beside: &[String]) -> Option<bool> {
         let k = key(line);
@@ -348,6 +375,22 @@ impl Judge<'_> {
     }
 }
 
+/// In a stretch of change that holds a line of the session's, the lines its
+/// edits wrote or took out a second time are its own too (2026-12-17: an `elif`
+/// with the same body as the `if` above it was staged without four of its
+/// lines, and what was staged still parsed). `again` says which lines those
+/// are; a stretch with no line of the session's keeps its verdicts.
+fn take_again(verdicts: &mut [Option<bool>], again: &[bool]) {
+    if !verdicts.contains(&Some(true)) {
+        return;
+    }
+    for (verdict, again) in verdicts.iter_mut().zip(again) {
+        if *verdict == Some(false) && *again {
+            *verdict = Some(true);
+        }
+    }
+}
+
 /// Short lines take the verdict of the nearest line that has one (the one
 /// before first), so a closing brace follows the block it closes.
 fn settle(verdicts: &[Option<bool>]) -> Vec<Option<bool>> {
@@ -406,7 +449,10 @@ pub fn derive_with(head: &str, work: &str, judge: &Judge, between: bool) -> Deri
         let ins: Vec<&str> = new[n].to_vec();
         let del: Vec<&str> = old[o].to_vec();
 
-        let raw: Vec<Option<bool>> = ins.iter().map(|l| judge.added(l, &beside)).collect();
+        let alone: Vec<Option<bool>> = ins.iter().map(|l| judge.added(l, &beside)).collect();
+        let again: Vec<bool> = ins.iter().map(|l| judge.again(l, true)).collect();
+        let mut raw = alone.clone();
+        take_again(&mut raw, &again);
         let mut add: Vec<bool> = if raw.iter().all(Option::is_none) {
             ins.iter().map(|l| judge.short_alone(l, true)).collect()
         } else {
@@ -432,7 +478,9 @@ pub fn derive_with(head: &str, work: &str, judge: &Judge, between: bool) -> Deri
         } else if none_taken {
             del.iter().map(|l| judge.removed_surely(l)).collect()
         } else {
-            let raw: Vec<Option<bool>> = del.iter().map(|l| judge.removed(l)).collect();
+            let mut raw: Vec<Option<bool>> = del.iter().map(|l| judge.removed(l)).collect();
+            let again: Vec<bool> = del.iter().map(|l| judge.again(l, false)).collect();
+            take_again(&mut raw, &again);
             if raw.iter().all(Option::is_none) {
                 del.iter().map(|l| judge.short_alone(l, false)).collect()
             } else {
@@ -442,17 +490,28 @@ pub fn derive_with(head: &str, work: &str, judge: &Judge, between: bool) -> Deri
 
         for (line, gone) in del.iter().zip(&drop) {
             if *gone {
-                selection.removed.push(key(line).to_string());
+                let only_again = judge.removed(line) == Some(false) && judge.again(line, false);
+                let list = if only_again {
+                    &mut selection.removed_again
+                } else {
+                    &mut selection.removed
+                };
+                list.push(key(line).to_string());
                 taken += 1;
             } else {
                 push_line(&mut text, line);
                 left += 1;
             }
         }
-        for (line, mine) in ins.iter().zip(&add) {
+        for (i, (line, mine)) in ins.iter().zip(&add).enumerate() {
             if *mine {
                 push_line(&mut text, line);
-                selection.added.push(key(line).to_string());
+                let list = if alone[i] == Some(false) && again[i] {
+                    &mut selection.added_again
+                } else {
+                    &mut selection.added
+                };
+                list.push(key(line).to_string());
                 taken += 1;
             } else {
                 left += 1;
@@ -591,19 +650,28 @@ fn parts(text: &str, other: &HashSet<&str>) -> Vec<String> {
 }
 
 fn note_edit(ev: &mut Evidence, old: &str, new: &str) {
-    let old_lines: HashSet<&str> = old.lines().collect();
-    let new_lines: HashSet<&str> = new.lines().collect();
+    let old_seq: Vec<&str> = old.lines().collect();
+    let new_seq: Vec<&str> = new.lines().collect();
+    let old_lines: HashSet<&str> = old_seq.iter().copied().collect();
+    let new_lines: HashSet<&str> = new_seq.iter().copied().collect();
     // A replacement inside a file can start and end in the middle of a line; a
     // whole file written (`old` empty) holds whole lines only.
     if !old.is_empty() {
         ev.added_parts.extend(parts(new, &old_lines));
         ev.removed_parts.extend(parts(old, &new_lines));
     }
-    for l in new.lines().filter(|l| !old_lines.contains(l)) {
-        ev.added.insert(l.to_string());
-    }
-    for l in old.lines().filter(|l| !new_lines.contains(l)) {
-        ev.removed.insert(l.to_string());
+    // By position in the edit, not by text alone: a line the edit adds may read
+    // exactly like a line that was in its old text already.
+    for change in TextDiff::from_slices(&old_seq, &new_seq).iter_all_changes() {
+        let line = change.value();
+        let set = match change.tag() {
+            ChangeTag::Equal => continue,
+            ChangeTag::Insert if old_lines.contains(line) => &mut ev.added_again,
+            ChangeTag::Insert => &mut ev.added,
+            ChangeTag::Delete if new_lines.contains(line) => &mut ev.removed_again,
+            ChangeTag::Delete => &mut ev.removed,
+        };
+        set.insert(line.to_string());
     }
 }
 
@@ -739,6 +807,7 @@ mod tests {
         Selection {
             added: added.iter().map(|s| s.to_string()).collect(),
             removed: removed.iter().map(|s| s.to_string()).collect(),
+            ..Selection::default()
         }
     }
 

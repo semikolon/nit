@@ -1846,3 +1846,106 @@ fn add_mine_refuses_a_staged_version_that_would_not_parse() {
         said(&add)
     );
 }
+
+// An edit that adds a second branch with nearly the same body as the first (2026-12-17). The shape is
+// that edit's, with the names replaced. Four of the new branch's lines stand in the edit's old text
+// already, so `--mine` left them, and what it staged still parsed: `entered_at=held.entered_at,` alone
+// is a valid assignment. The commit would have gone through without the branch's effect.
+
+const TWIN: &str = "proj/twin.py";
+
+const ONE_BRANCH: &str = r#"def update(self, reason):
+    if reason:
+        if self.mode != "holding":
+            self.state = State(
+                mode="holding",
+                entered_at=now(),
+                reason=reason
+            )
+        return
+"#;
+
+const TWO_BRANCHES: &str = r#"def update(self, reason):
+    if reason:
+        held = self.state
+        if self.mode != "holding":
+            self.state = State(
+                mode="holding",
+                entered_at=now(),
+                reason=reason
+            )
+        elif held.reason != reason:
+            # Still holding, for another reason than before
+            self.state = State(
+                mode="holding",
+                entered_at=held.entered_at,
+                reason=reason
+            )
+        return
+"#;
+
+/// One Edit call in the shape Claude Code records.
+fn edit_transcript(sb: &Sandbox, rel: &str, old: &str, new: &str) -> PathBuf {
+    let row = serde_json::json!({"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": "t1", "name": "Edit",
+         "input": {"file_path": sb.home.join(rel), "old_string": old, "new_string": new}}]}});
+    let path = sb.home.join("transcript.jsonl");
+    fs::write(&path, format!("{row}\n")).unwrap();
+    path
+}
+
+#[test]
+fn add_mine_takes_the_lines_an_edit_wrote_a_second_time() {
+    let sb = Sandbox::new();
+    sb.base_commit(&[(TWIN, ONE_BRANCH)]);
+    sb.write(TWIN, TWO_BRANCHES);
+    let t = edit_transcript(&sb, TWIN, ONE_BRANCH, TWO_BRANCHES);
+
+    let add = nit_with_transcript(&sb, "A", &t, &["add", "--mine", TWIN]);
+    assert!(add.status.success(), "{}", said(&add));
+    let commit = nit_with_transcript(&sb, "A", &t, &["commit", "-m", "the second branch"]);
+    assert!(commit.status.success(), "{}", said(&commit));
+
+    assert_eq!(sb.show(&format!("HEAD:{TWIN}")), TWO_BRANCHES);
+}
+
+#[test]
+fn add_mine_takes_out_all_of_a_branch_that_has_a_twin() {
+    let sb = Sandbox::new();
+    sb.base_commit(&[(TWIN, TWO_BRANCHES)]);
+    sb.write(TWIN, ONE_BRANCH);
+    let t = edit_transcript(&sb, TWIN, TWO_BRANCHES, ONE_BRANCH);
+
+    let add = nit_with_transcript(&sb, "A", &t, &["add", "--mine", TWIN]);
+    assert!(add.status.success(), "{}", said(&add));
+    let commit = nit_with_transcript(&sb, "A", &t, &["commit", "-m", "one branch again"]);
+    assert!(commit.status.success(), "{}", said(&commit));
+
+    assert_eq!(sb.show(&format!("HEAD:{TWIN}")), ONE_BRANCH);
+}
+
+#[test]
+fn add_mine_leaves_another_sessions_lines_that_read_like_ones_it_wrote_twice() {
+    // The other session's block repeats three of this session's repeated lines, at the same
+    // indentation, in another part of the file. No line beside them is this session's.
+    let between = "\n\ndef unrelated_function_between_the_two_edits():\n    return None\n\n\n";
+    let reset_before =
+        "def reset(self, reason):\n    if self.stale:\n        if reason:\n            pass\n";
+    let reset_theirs = "def reset(self, reason):\n    if self.stale:\n        if reason:\n            self.state = State(\n                mode=\"holding\",\n                entered_at=then(),\n                reason=reason\n            )\n";
+    let sb = Sandbox::new();
+    sb.base_commit(&[(TWIN, &format!("{ONE_BRANCH}{between}{reset_before}"))]);
+    let on_disk = format!("{TWO_BRANCHES}{between}{reset_theirs}");
+    sb.write(TWIN, &on_disk);
+    let t = edit_transcript(&sb, TWIN, ONE_BRANCH, TWO_BRANCHES);
+
+    let add = nit_with_transcript(&sb, "A", &t, &["add", "--mine", TWIN]);
+    assert!(add.status.success(), "{}", said(&add));
+    let commit = nit_with_transcript(&sb, "A", &t, &["commit", "-m", "only mine"]);
+    assert!(commit.status.success(), "{}", said(&commit));
+
+    assert_eq!(
+        sb.show(&format!("HEAD:{TWIN}")),
+        format!("{TWO_BRANCHES}{between}{reset_before}")
+    );
+    assert_eq!(fs::read_to_string(sb.home.join(TWIN)).unwrap(), on_disk);
+}

@@ -165,6 +165,10 @@ the session's index, never the work tree, so no error loses a line.
   not parse and the work tree's does, the lines standing between this session's own in one stretch are taken as
   well; if it still does not parse, nothing is staged and nit names the lines left. A prose file has no such
   check, because there a line between two of this session's may be another session's item.
+- A line an editing call writes although its old text already holds the same text (the body of a second branch
+  that is nearly the first) is this session's only in a stretch of change that holds another line of its own, and
+  so is a line it takes out while its new text still holds it. A parse check does not cover this: on 2026-12-17 an
+  `elif` staged without four such lines was valid Python that did nothing.
 - A removal is never staged without its replacement: where a change puts lines in and none is this session's,
   a line it takes out is staged only on a record of the removal itself (an editing call, `--with`). Without
   this rule the removal of a line was staged while its reworded version was left, which commits the line's
